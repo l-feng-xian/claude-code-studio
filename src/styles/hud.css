@@ -1,0 +1,279 @@
+/* ==========================================================================
+   Status panel (the claude-hud integration)
+   A floating panel in the top-right corner of the transcript, collapsible to a
+   small capsule. It overlays the conversation, so it never moves the composer.
+   ========================================================================== */
+
+.hud {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  z-index: 6;
+  width: 300px;
+  max-width: calc(100% - 28px);
+  max-height: calc(100% - 20px);
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--bg-elev) 96%, transparent);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.4;
+  user-select: none;
+  animation: popIn 0.12s ease;
+}
+.hud[hidden] {
+  display: none;
+}
+
+/* Header: title, minimize, settings */
+.hud-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 0 5px 0 12px;
+}
+.hud-head.has-body {
+  border-bottom: 1px solid var(--border-soft);
+}
+.hud-title {
+  flex: 1 1 auto;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-4);
+}
+.hud-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--text-4);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.hud-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.hud-btn .ico {
+  width: 14px;
+  height: 14px;
+}
+
+/* Rows */
+.hud-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 5px 0 6px;
+}
+.hud-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 12px;
+  min-width: 0;
+}
+/* A row's matter is cut with an ellipsis; its figure sits at the right. */
+.hud-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hud-row.wrap .hud-row-main {
+  white-space: normal;
+  overflow: visible;
+}
+.hud-row-tail {
+  flex: none;
+  color: var(--text-4);
+}
+.hud-row.is-link {
+  cursor: pointer;
+}
+.hud-row.is-link:hover {
+  background: var(--bg-hover);
+}
+.hud-sep-row {
+  height: 1px;
+  margin: 5px 12px;
+  background: var(--border-soft);
+}
+
+.hud-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.hud-ico {
+  flex: none;
+  width: 12px;
+  text-align: center;
+}
+.hud-sep {
+  color: var(--text-4);
+  margin: 0 2px;
+}
+
+.hud-label,
+.hud-dim {
+  color: var(--text-4);
+}
+.hud-val {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.hud-mono,
+.hud-row-tail {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.hud-path {
+  color: var(--text-2);
+}
+.hud-branch,
+.hud-cyan {
+  color: var(--blue);
+}
+.hud-agent-type {
+  color: var(--purple);
+}
+
+.hud .is-green {
+  color: var(--green);
+}
+.hud .is-blue {
+  color: var(--blue);
+}
+.hud .is-amber {
+  color: var(--amber);
+}
+.hud .is-purple {
+  color: var(--purple);
+}
+.hud .is-red {
+  color: var(--red);
+}
+.hud .is-run {
+  color: var(--amber);
+}
+
+/* Ten cells, like claude-hud's `████░░░░░░`. */
+.hud-bar {
+  display: inline-block;
+  width: 42px;
+  height: 8px;
+  flex: none;
+  border-radius: 2px;
+  background: var(--border-strong);
+  overflow: hidden;
+  -webkit-mask: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 4.2px);
+  mask: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 4.2px);
+}
+.hud-bar-fill {
+  display: block;
+  height: 100%;
+  background: currentColor;
+  transition: width 0.3s ease;
+}
+
+/* The running task: a spinner and a clock that ticks every second. */
+.hud-part.is-running .hud-spin {
+  color: var(--accent);
+}
+.hud-run .hud-val {
+  color: var(--text);
+}
+.hud-svg {
+  display: inline-flex;
+  color: var(--text-4);
+}
+.hud-svg .ico {
+  width: 12px;
+  height: 12px;
+}
+
+/* Collapsed: just a capsule. It shows the running clock while Claude works. */
+.hud.is-min {
+  width: auto;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+}
+.hud-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elev-2) 94%, transparent);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--shadow-md);
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.hud-capsule:hover {
+  background: var(--bg-elev-2);
+  color: var(--text);
+  border-color: var(--accent-border);
+}
+.hud-capsule.is-running {
+  padding: 0 10px 0 8px;
+  color: var(--text);
+}
+.hud-capsule .hud-spin {
+  color: var(--accent);
+}
+.hud-capsule-ico {
+  display: inline-flex;
+  color: var(--text-3);
+}
+.hud-capsule-ico .ico {
+  width: 15px;
+  height: 15px;
+}
+
+/* The panel's settings menu */
+.settings-input {
+  flex: none;
+  width: 160px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+.settings-input:focus {
+  border-color: var(--accent-border);
+}
+
+/* The menu lists a dozen switches: one line each, the explanation is the tooltip. */
+.hud-menu-popover .settings-toggle {
+  padding: 6px 8px;
+}
+.hud-menu-popover .settings-desc {
+  display: none;
+}
+.hud-menu-popover .settings-texts {
+  flex: 1 1 auto;
+}

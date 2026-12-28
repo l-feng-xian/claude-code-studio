@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Claude Code Studio</title>
+  </head>
+  <body class="theme-dark">
+    <div id="app">
+      <header id="titlebar">
+        <button id="titlebar-sidebar" class="tb-btn" title="展开 / 收起侧边栏 (Ctrl+B)" aria-label="切换侧边栏"></button>
+        <div id="tabstrip">
+          <div id="tabs" role="tablist"></div>
+          <button id="tab-new" class="tb-btn tab-new" title="新建会话 (Ctrl+N)" aria-label="新建会话"></button>
+        </div>
+        <div class="tb-drag" data-tauri-drag-region></div>
+        <div class="win-controls">
+          <button id="win-min" class="win-btn" title="最小化" aria-label="最小化"></button>
+          <button id="win-max" class="win-btn" title="最大化 / 还原" aria-label="最大化"></button>
+          <button id="win-close" class="win-btn win-close" title="关闭" aria-label="关闭"></button>
+        </div>
+      </header>
+
+      <div id="workspace">
+        <aside id="sidebar" aria-label="项目与文件">
+          <div id="sidebar-head">
+            <div class="sb-switch" role="tablist" aria-label="侧边栏视图">
+              <button id="sb-tab-projects" class="sb-tab active" role="tab" title="项目与文件" aria-selected="true">
+                <span class="sb-tab-ico" id="sb-ico-projects"></span>
+                <span>项目</span>
+                <span class="sidebar-count" id="project-count"></span>
+              </button>
+              <button id="sb-tab-sessions" class="sb-tab" role="tab" title="Claude Code: Sessions" aria-selected="false">
+                <span class="sb-tab-ico" id="sb-ico-sessions"></span>
+                <span>会话</span>
+              </button>
+            </div>
+            <button id="btn-git-graph" class="icon-btn sb-git-btn" title="Git Graph · Git 图谱" aria-label="Git Graph"></button>
+            <div class="grow"></div>
+            <button id="btn-add-project" class="icon-btn" title="添加项目文件夹" aria-label="添加项目"></button>
+            <button id="btn-collapse-sidebar" class="icon-btn" title="收起侧边栏 (Ctrl+B)" aria-label="收起侧边栏"></button>
+          </div>
+          <div id="project-list" class="scroll"></div>
+          <div id="sessions-view" class="scroll" hidden></div>
+          <div id="sidebar-foot">
+            <div id="cli-status" class="cli-status" title="Claude Code CLI">
+              <span class="status-dot"></span>
+              <span id="cli-status-text">正在检测 Claude Code…</span>
+            </div>
+            <button id="btn-app-settings" class="icon-btn" title="应用设置（通知 / 阅读 / 初始权限模式）" aria-label="应用设置"></button>
+            <button id="btn-theme" class="icon-btn" title="切换深色 / 浅色主题" aria-label="切换主题"></button>
+          </div>
+        </aside>
+        <div id="sidebar-resizer" title="拖动调整宽度"></div>
+
+        <main id="main">
+          <section id="session-view" hidden>
+            <header id="session-header">
+              <div class="sh-title-wrap">
+                <span id="session-title" class="sh-title"></span>
+                <span id="session-branch" class="sh-branch" hidden></span>
+              </div>
+              <div class="grow"></div>
+              <button id="btn-focus-view" class="icon-btn hdr-btn focus-view-btn" title="专注视图：折叠工具调用与活动，只突出对话内容" aria-label="切换专注视图"></button>
+              <label class="sh-font" title="拖动调节会话页文字大小">
+                <span class="sh-font-ico" id="sh-font-ico" aria-hidden="true"></span>
+                <input id="chat-font-slider" type="range" min="85" max="140" step="5" value="100" aria-label="会话文字大小">
+                <span id="chat-font-value" class="sh-font-val">100%</span>
+              </label>
+              <div id="diff-stats" class="diff-stats" role="button" tabindex="0" title="当前会话中 Claude 累计修改的代码行数（点击查看本次会话改动）">
+                <span class="diff-add" id="diff-add"></span>
+                <span class="diff-del" id="diff-del"></span>
+              </div>
+              <button id="btn-refs" class="icon-btn hdr-btn refs-btn" title="查看 Agent 引用了哪些上下文、文件、技能、子代理与 MCP 工具" aria-label="查看 Agent 引用"><span class="refs-count" id="refs-count"></span></button>
+              <button id="btn-tasks" class="icon-btn hdr-btn count-btn" title="后台任务：查看 Claude 在后台运行的命令与子代理" aria-label="后台任务"><span class="hdr-count" id="tasks-count"></span></button>
+              <button id="btn-bookmarks" class="icon-btn hdr-btn count-btn" title="回复书签：收藏的回复" aria-label="回复书签"><span class="hdr-count" id="bookmarks-count"></span></button>
+              <button id="btn-fork" class="icon-btn hdr-btn" title="分叉会话：把当前对话复制到新会话继续，原会话保持不变" aria-label="分叉会话"></button>
+              <button id="btn-bookmark" class="icon-btn hdr-btn" title="收藏此会话" aria-label="收藏"></button>
+              <button id="btn-history" class="icon-btn hdr-btn" title="历史会话" aria-label="历史会话"></button>
+              <button id="btn-new-session" class="icon-btn hdr-btn" title="在此项目新建会话" aria-label="新建会话"></button>
+            </header>
+
+            <div id="transcript-wrap">
+              <div id="transcript" class="scroll" tabindex="-1"></div>
+              <button id="pinned-prompt" class="pinned-prompt" type="button" hidden></button>
+              <button id="scroll-bottom" class="scroll-bottom" title="回到最新消息" hidden></button>
+              <div id="hud" class="hud" role="region" aria-label="会话状态" hidden></div>
+            </div>
+
+            <div id="bottom-dock">
+              <div id="approval-dock"></div>
+              <div id="composer-wrap">
+                <div id="composer" class="composer">
+                  <div id="attachment-row" class="attachment-row" hidden></div>
+                  <div class="composer-input-wrap">
+                    <div id="prediction-ghost" class="prediction-ghost" hidden><span class="prediction-text" id="prediction-text"></span><kbd class="prediction-key">Tab</kbd></div>
+                    <textarea id="composer-input" rows="1" spellcheck="false" autocomplete="off" placeholder="给 Claude 分配任务…  (/ 命令 · @ 文件 · Enter 发送 · Shift+Enter 换行)"></textarea>
+                  </div>
+                  <div class="composer-bar">
+                    <button id="btn-attach" class="comp-icon-btn" title="添加附件：图片、PDF、文本/代码文件（也可粘贴或拖入）" aria-label="添加附件"></button>
+                    <span id="composer-context" class="ctx-usage" hidden></span>
+                    <button id="btn-model" class="chip-btn model-chip" title="切换模型与推理强度"></button>
+                    <div id="context-chips" class="context-chips"></div>
+                    <div class="grow"></div>
+                    <button id="btn-mode" class="chip-btn mode-chip" title="权限模式"></button>
+                    <button id="btn-stop" class="send-btn stop-btn" title="停止生成（中断当前任务）" aria-label="停止生成" hidden></button>
+                    <button id="btn-send" class="send-btn" title="发送 (Enter)" aria-label="发送"></button>
+                  </div>
+                  <div id="input-hint" class="input-hint"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="preview-view" hidden></section>
+          <section id="git-view" hidden></section>
+          <section id="welcome-view" hidden></section>
+        </main>
+      </div>
+    </div>
+
+    <div id="popover-root"></div>
+    <div id="toast-root" aria-live="polite"></div>
+    <div id="modal-root"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

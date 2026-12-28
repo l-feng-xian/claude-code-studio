@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>HTML 预览示例</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: radial-gradient(circle at 20% 10%, #2b2340, #0f1117 60%); color: #e9e6e1; padding: 44px 48px; }
+  h1 { margin: 0 0 10px; font-size: 28px; letter-spacing: -0.01em; }
+  p { color: #b9b5af; line-height: 1.7; max-width: 620px; }
+  .row { display: flex; gap: 14px; margin-top: 26px; flex-wrap: wrap; }
+  .card { background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.1); border-radius: 14px; padding: 16px 18px; min-width: 150px; }
+  .card b { display: block; font-size: 22px; color: #f2a27f; margin-bottom: 4px; }
+  .card span { font-size: 13px; color: #9d9890; }
+  code { background: rgba(255,255,255,.08); padding: 2px 6px; border-radius: 5px; font-family: Consolas, monospace; font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>HTML 文件预览</h1>
+  <p>这个页面在沙箱 iframe 中渲染：样式与布局正常生效，但 <code>&lt;script&gt;</code> 被 CSP 与 sandbox 属性拦截，无法访问应用或本地数据。</p>
+  <div class="row">
+    <div class="card"><b>0</b><span>允许执行的脚本</span></div>
+    <div class="card"><b>100%</b><span>本地离线渲染</span></div>
+    <div class="card"><b>Rust</b><span>原生读取文件</span></div>
+  </div>
+  <script>document.body.insertAdjacentHTML("beforeend", '<p id="ran" style="color:#f07178">SCRIPT RAN</p>');</script>
+</body>
+</html>
