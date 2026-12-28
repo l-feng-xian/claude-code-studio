@@ -256,10 +256,20 @@ fn http_get(url: &str, accept: &str, ua: &str) -> Result<(u16, Vec<u8>), String>
     Ok((status, out))
 }
 
-fn http_download(url: &str, dest: &Path, ua: &str, max_bytes: u64) -> Result<u64, String> {
+fn http_download(url: &str, dest: &Path, ua: &str, api_binary: bool, max_bytes: u64) -> Result<u64, String> {
     let mut file = File::create(dest).map_err(|e| format!("无法创建文件：{e}"))?;
     let mut total: u64 = 0;
-    let result = http::get(url, &[("User-Agent", ua)], 512 * 1024 * 1024, &mut |chunk| {
+    let headers: Vec<(&str, &str)> = if api_binary {
+        // The REST asset endpoint answers 302 to the CDN; winhttp follows it.
+        vec![
+            ("User-Agent", ua),
+            ("Accept", "application/octet-stream"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ]
+    } else {
+        vec![("User-Agent", ua)]
+    };
+    let result = http::get(url, &headers, 512 * 1024 * 1024, &mut |chunk| {
         total += chunk.len() as u64;
         if total > max_bytes {
             return Err("更新包过大".to_string());
@@ -359,11 +369,15 @@ pub fn update_check(app: tauri::AppHandle) -> Result<Value, String> {
         if let Some(arr) = v.get("assets").and_then(Value::as_array) {
             for a in arr {
                 let name = a.get("name").and_then(Value::as_str).unwrap_or("");
-                let url = a.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
-                if !name.is_empty() && !url.is_empty() {
+                let browser = a.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
+                // The REST asset URL (api.github.com) redirects to the CDN: downloadable even where
+                // github.com itself is unreachable, as long as the API host is.
+                let api = a.get("url").and_then(Value::as_str).unwrap_or(browser);
+                if !name.is_empty() && !browser.is_empty() {
                     assets.push(json!({
                         "name": name,
-                        "url": url,
+                        "url": api,
+                        "browserUrl": browser,
                         "size": a.get("size").and_then(Value::as_u64).unwrap_or(0)
                     }));
                 }
@@ -456,6 +470,7 @@ pub fn update_pull(
     version: String,
     asset_name: Option<String>,
     asset_url: Option<String>,
+    asset_browser_url: Option<String>,
 ) -> Result<Value, String> {
     let current = app.package_info().version.to_string();
     let ua = format!("ClaudeCodeStudio/{current}");
@@ -470,7 +485,19 @@ pub fn update_pull(
             .join("updates");
         fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
         let dest = dir.join(&name);
-        let bytes = http_download(&url, &dest, &ua, 400 * 1024 * 1024)?;
+        let api_url = url.contains("api.github.com") || url.contains("/releases/assets/");
+        let first = http_download(&url, &dest, &ua, api_url, 400 * 1024 * 1024);
+        let bytes = match first {
+            Ok(b) => b,
+            Err(api_err) => {
+                // Fall back to the browser download URL (github.com) when the API route failed.
+                match asset_browser_url.as_deref().filter(|u| !u.is_empty() && *u != url) {
+                    Some(browser) => http_download(browser, &dest, &ua, false, 400 * 1024 * 1024)
+                        .map_err(|browser_err| format!("{api_err}；{browser_err}"))?,
+                    None => return Err(api_err),
+                }
+            }
+        };
         return Ok(json!({
             "ok": true,
             "kind": "release",
@@ -532,7 +559,7 @@ pub fn update_pull(
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
     let name = format!("claude-code-studio-source-v{}.zip", sanitize_file_name(&version));
     let dest = dir.join(&name);
-    let bytes = http_download(&format!("{base}/zipball/main"), &dest, &ua, 200 * 1024 * 1024)?;
+    let bytes = http_download(&format!("{base}/zipball/main"), &dest, &ua, false, 200 * 1024 * 1024)?;
     Ok(json!({
         "ok": true,
         "kind": "source-zip",

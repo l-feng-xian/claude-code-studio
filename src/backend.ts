@@ -34,7 +34,10 @@ export interface SessionEvent {
 
 export interface UpdateAsset {
   name: string;
+  /** GitHub REST asset URL (api.github.com…/releases/assets/{id}); follows a redirect to the CDN. */
   url: string;
+  /** Browser download URL (github.com/…/releases/download/…). */
+  browserUrl: string;
   size: number;
 }
 
@@ -171,8 +174,14 @@ export const api = {
   /** Ask GitHub whether a newer version exists (latest release, or package.json on main). */
   updateCheck: () => invoke<UpdateCheckResult>("update_check"),
   /** Fetch the update: downloads a release asset, or pulls the source checkout / archive. */
-  updatePull: (kind: string, version: string, assetName?: string | null, assetUrl?: string | null) =>
-    invoke<UpdatePullResult>("update_pull", { kind, version, assetName: assetName ?? null, assetUrl: assetUrl ?? null }),
+  updatePull: (kind: string, version: string, assetName?: string | null, assetUrl?: string | null, assetBrowserUrl?: string | null) =>
+    invoke<UpdatePullResult>("update_pull", {
+      kind,
+      version,
+      assetName: assetName ?? null,
+      assetUrl: assetUrl ?? null,
+      assetBrowserUrl: assetBrowserUrl ?? null,
+    }),
 
   onSessionEvent: (handler: (ev: SessionEvent) => void): Promise<UnlistenFn> =>
     listen<SessionEvent>("cc://session", (e) => handler(e.payload)),

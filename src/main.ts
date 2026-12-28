@@ -233,11 +233,12 @@ function startUpdateAutoCheck(): void {
 }
 
 /** The package to download for a release: installer first, then portable exe, then any exe / zip. */
-function pickUpdateAsset(info: UpdateCheckResult): { name: string; url: string } | null {
+function pickUpdateAsset(info: UpdateCheckResult): { name: string; url: string; browserUrl: string } | null {
   const assets = info.assets || [];
   if (!assets.length) return null;
   const find = (re: RegExp) => assets.find((a) => re.test(a.name));
-  return find(/-setup\.exe$/i) || find(/portable.*\.exe$/i) || find(/\.exe$/i) || find(/\.zip$/i) || assets[0];
+  const a = find(/-setup\.exe$/i) || find(/portable.*\.exe$/i) || find(/\.exe$/i) || find(/\.zip$/i) || assets[0];
+  return a ? { name: a.name, url: a.url, browserUrl: a.browserUrl } : null;
 }
 
 async function pullUpdate(): Promise<void> {
@@ -249,7 +250,7 @@ async function pullUpdate(): Promise<void> {
   renderUpdateSection?.();
   try {
     const asset = info.kind === "release" ? pickUpdateAsset(info) : null;
-    updatePullResult = await api.updatePull(info.kind, info.latest, asset?.name ?? null, asset?.url ?? null);
+    updatePullResult = await api.updatePull(info.kind, info.latest, asset?.name ?? null, asset?.url ?? null, asset?.browserUrl ?? null);
   } catch (err) {
     updatePullError = err instanceof Error ? err.message : String(err);
   } finally {
