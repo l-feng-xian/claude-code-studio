@@ -92,13 +92,15 @@ export function renderTabs(): void {
   for (const ref of state.tabOrder) {
     if (!tabExists(ref)) continue;
     const active = state.active?.kind === ref.kind && state.active?.id === ref.id;
+    // A session tab whose task is still running cannot be closed by accident.
+    const running = ref.kind === "session" && !!peekRuntime(ref.id)?.running;
     const el = document.createElement("div");
-    el.className = `tab${active ? " active" : ""}`;
+    el.className = `tab${active ? " active" : ""}${running ? " running" : ""}`;
     el.dataset.kind = ref.kind;
     el.dataset.id = ref.id;
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", active ? "true" : "false");
-    el.title = tabTitle(ref);
+    el.title = running ? `${tabTitle(ref)}（会话运行中）` : tabTitle(ref);
 
     const icon = document.createElement("span");
     icon.className = "tab-icon";
@@ -109,10 +111,10 @@ export function renderTabs(): void {
     title.textContent = tabTitle(ref);
 
     const close = document.createElement("button");
-    close.className = "tab-close";
+    close.className = `tab-close${running ? " blocked" : ""}`;
     close.type = "button";
-    close.setAttribute("aria-label", "关闭标签页");
-    close.title = "关闭";
+    close.setAttribute("aria-label", running ? "会话运行中，无法关闭" : "关闭标签页");
+    close.title = running ? "会话运行中，无法关闭" : "关闭";
     close.innerHTML = ico("close");
     close.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -411,6 +413,11 @@ function neighborRef(ref: TabRef): TabRef | null {
 }
 
 export async function closeTab(ref: TabRef): Promise<void> {
+  // A running session must not be closed by a stray click / middle click: tell the user why.
+  if (ref.kind === "session" && peekRuntime(ref.id)?.running) {
+    toast("会话运行中，无法关闭", "info", 2200);
+    return;
+  }
   const isActive = state.active?.kind === ref.kind && state.active?.id === ref.id;
   const neighbor = isActive ? neighborRef(ref) : null;
   if (ref.kind === "session") {

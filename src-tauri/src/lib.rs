@@ -1,6 +1,7 @@
 mod claude;
 mod fsops;
 mod git;
+mod update;
 
 use tauri::{Emitter, Manager};
 
@@ -112,6 +113,16 @@ fn configure_webview2_low_memory() {
 
 pub fn run() {
     configure_webview2_low_memory();
+    let mut context = tauri::generate_context!();
+    // Optional isolation hook: run a test / second copy with its own config, state.json and
+    // WebView2 profile, so it does not touch a running installed copy.
+    if let Some(dir) = std::env::var_os("CCS_APP_DIR") {
+        if !dir.is_empty() {
+            context.config_mut().app.app_directories_override = Some(
+                tauri::utils::config::AppDirectoriesOverride::Root(std::path::PathBuf::from(dir)),
+            );
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -158,8 +169,10 @@ pub fn run() {
             git::git_action,
             git::git_repo_config,
             git::git_brief_status,
+            update::update_check,
+            update::update_pull,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Claude Code Studio")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {

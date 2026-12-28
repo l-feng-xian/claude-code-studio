@@ -142,6 +142,20 @@
   color: var(--text);
   opacity: 1 !important;
 }
+/* Running session: its × stays visible but muted; clicking it only shows "会话运行中，无法关闭". */
+.tab-close.blocked {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+.tab:hover .tab-close.blocked,
+.tab.active .tab-close.blocked {
+  opacity: 0.5;
+}
+.tab-close.blocked:hover {
+  background: var(--amber-soft);
+  color: var(--amber);
+  opacity: 0.85 !important;
+}
 .tab-new {
   width: 34px;
   height: 100%;
@@ -895,6 +909,120 @@ body[data-theme="light"] .welcome-logo {
 }
 .app-settings-popover {
   overflow: visible;
+}
+
+/* "更新" badge on the settings button when a newer version is available */
+#btn-app-settings {
+  position: relative;
+}
+.update-badge {
+  position: absolute;
+  top: -5px;
+  right: -9px;
+  height: 15px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--red);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 0 0 2px var(--bg-sidebar);
+  animation: updPop 0.22s ease;
+}
+#btn-app-settings.has-update {
+  color: var(--amber);
+}
+@keyframes updPop {
+  from {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+/* "版本与更新" block inside the app settings menu */
+.settings-update {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 8px 6px;
+}
+.settings-update-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.settings-update-ver {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-3);
+}
+.settings-update-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.settings-update-status b {
+  color: var(--text);
+  font-weight: 650;
+}
+.settings-update-status.avail {
+  color: var(--text-2);
+}
+.settings-update-status.ok {
+  color: var(--green);
+}
+.settings-update-status.err {
+  color: var(--red);
+  word-break: break-word;
+}
+.settings-update-status.busy {
+  align-items: center;
+}
+.settings-update-status .upd-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 3px var(--amber-soft);
+}
+.settings-update-notes {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-soft);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 90px;
+  overflow-y: auto;
+  user-select: text;
+}
+.settings-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.settings-update-actions .btn {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  height: 26px;
 }
 .settings-select-row {
   display: flex;

@@ -56,6 +56,8 @@ const MAX_MARKDOWN_TEXT = 80_000;
 const MAX_INLINE_IMAGE_CHARS = 420_000;
 const MAX_TOOL_INPUT_CHARS = 60_000;
 const MAX_RUNTIME_STEPS = 600;
+/** How long a result waits for the CLI to pick up a message inserted around the same moment. */
+const HELD_RESULT_GRACE_MS = 2000;
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -276,6 +278,28 @@ function applyToolInput(rt: SessionRuntime, tool: ToolBlock, input: any): void {
   if (tool.status === "preparing") tool.status = "pending";
   countToolStats(rt, tool);
   hudToolInput(rt, tool, Date.now());
+}
+
+/* ---- Project files changed by Claude: let the sidebar refresh those folders ---- */
+
+const FILE_WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "NotepadEdit"]);
+const pendingFileChanges = new Set<string>();
+let fileChangeTimer: number | undefined;
+
+function noteFileToolResult(tool: ToolBlock): void {
+  if (tool.isError || !FILE_WRITE_TOOLS.has(tool.name)) return;
+  const input = tool.input || {};
+  const raw = input.file_path ?? input.path ?? input.notebook_path;
+  if (typeof raw !== "string" || !raw.trim()) return;
+  pendingFileChanges.add(raw.trim());
+  if (fileChangeTimer) window.clearTimeout(fileChangeTimer);
+  fileChangeTimer = window.setTimeout(() => {
+    fileChangeTimer = undefined;
+    const paths = [...pendingFileChanges];
+    pendingFileChanges.clear();
+    // Refresh the sidebar tree now; a file watcher would not be needed for files Claude writes.
+    if (paths.length) emit("files-changed", { paths });
+  }, 300);
 }
 
 function countToolStats(rt: SessionRuntime, tool: ToolBlock): void {
@@ -526,7 +550,7 @@ function extractToolResult(block: any, msg: any): { text: string; images: string
   return { text, images, isError };
 }
 
-function attachToolResult(rt: SessionRuntime, msg: any, block: any): boolean {
+function attachToolResult(rt: SessionRuntime, msg: any, block: any, fromHistory = false): boolean {
   const id = block?.tool_use_id;
   if (!id) return false;
   const tool = rt.toolById.get(id);
@@ -540,6 +564,7 @@ function attachToolResult(rt: SessionRuntime, msg: any, block: any): boolean {
   finalizeToolDisplay(tool);
   hudToolResult(rt, tool, msg, ts(msg.timestamp));
   noteBackgroundTool(rt, tool, msg, text);
+  if (!fromHistory) noteFileToolResult(tool);
   if (tool.permissionId) {
     const item = rt.permissions.find((p) => p.requestId === tool.permissionId);
     if (item && item.state === "pending") {
@@ -842,7 +867,7 @@ function handleUserMessage(rt: SessionRuntime, msg: any, fromHistory: boolean): 
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "tool_result") {
-        if (attachToolResult(rt, msg, block)) touchedTools = true;
+        if (attachToolResult(rt, msg, block, fromHistory)) touchedTools = true;
       } else if (fromHistory && block.type === "text") {
         const text = String(block.text || "");
         if (!isSyntheticPrompt(text)) {
@@ -998,11 +1023,13 @@ function handleResult(rt: SessionRuntime, tab: SessionTab, msg: any): void {
   if (typeof msg.num_turns === "number") usage.turns += msg.num_turns;
   rt.lastResultAt = Date.now();
 
-  // A message inserted while Claude was working that the CLI has queued but not taken up yet
-  // (it was acknowledged with command_lifecycle "queued"): this result ends the current turn,
-  // and Claude goes on to it as the next turn right away. Keep the task running — no "done",
-  // no notification — until that turn's own result arrives.
-  if (!wasStopped && held.some((s) => s.queuedAck)) {
+  // A message inserted while Claude was working that has not been answered by this result yet
+  // belongs to the next turn: the CLI ends the current turn with this result and goes on to the
+  // inserted message right away (its lifecycle / replay events can arrive a moment after the
+  // result, or the message was already acknowledged as "queued"). Keep the task running — no
+  // "done", no notification — until that turn's own result arrives. Only if the CLI never takes
+  // the message up within a short grace period does the turn really end here.
+  if (!wasStopped && held.length) {
     for (const s of rt.steps) {
       if (s.kind === "user" && s.uuid && answered.has(s.uuid) && (s.inserted || s.held || s.queuedAck)) {
         s.inserted = false;
@@ -1014,9 +1041,37 @@ function handleResult(rt: SessionRuntime, tab: SessionTab, msg: any): void {
     tab.updatedAt = Date.now();
     scheduleSave();
     emitMeta();
+    rt.deferredResult = { msg, success };
+    if (rt.resultHoldTimer) window.clearTimeout(rt.resultHoldTimer);
+    rt.resultHoldTimer = window.setTimeout(() => {
+      rt.resultHoldTimer = undefined;
+      if (!rt.running || rt.live) return;
+      const stuck = rt.steps.filter((s) => s.kind === "user" && s.inserted && s.held && !s.queuedAck);
+      if (!stuck.length) return;
+      // A message the CLI has already taken up (no longer "held") is running its turn now.
+      const takenOver = rt.steps.some((s) => s.kind === "user" && s.inserted && !s.held);
+      for (const s of stuck) refuseInsert(rt, tab, s);
+      if (takenOver) return;
+      // The CLI ignored the inserted message(s): the turn ended with the deferred result.
+      const deferred = rt.deferredResult || {
+        msg: { subtype: "success", is_error: false, uuid: `held-${Date.now()}` },
+        success: true,
+      };
+      finishTurn(rt, tab, deferred.msg, deferred.success, false);
+    }, HELD_RESULT_GRACE_MS);
     return;
   }
 
+  finishTurn(rt, tab, msg, success, wasStopped);
+}
+
+/** Ends a turn once its result is final: status UI, completion notice, idle-sleep timer. */
+function finishTurn(rt: SessionRuntime, tab: SessionTab, msg: any, success: boolean, wasStopped: boolean): void {
+  if (rt.resultHoldTimer) {
+    window.clearTimeout(rt.resultHoldTimer);
+    rt.resultHoldTimer = undefined;
+  }
+  rt.deferredResult = null;
   rt.running = false;
   rt.sleeping = false;
   rt.live = undefined;
@@ -1479,6 +1534,16 @@ function handleExit(rt: SessionRuntime, tab: SessionTab, ev: SessionEvent): void
   rt.live = undefined;
   rt.cliMode = null;
   rt.modeReq = null;
+  rt.deferredResult = null;
+  if (rt.resultHoldTimer) {
+    window.clearTimeout(rt.resultHoldTimer);
+    rt.resultHoldTimer = undefined;
+  }
+  rt.deferredResult = null;
+  if (rt.resultHoldTimer) {
+    window.clearTimeout(rt.resultHoldTimer);
+    rt.resultHoldTimer = undefined;
+  }
   rt.statusText = undefined;
   rt.sleeping = false;
   rt.stopRequested = false;
@@ -1846,6 +1911,11 @@ async function forceStop(rt: SessionRuntime, tab: SessionTab): Promise<void> {
     window.clearTimeout(rt.interruptFallback);
     rt.interruptFallback = undefined;
   }
+  if (rt.resultHoldTimer) {
+    window.clearTimeout(rt.resultHoldTimer);
+    rt.resultHoldTimer = undefined;
+  }
+  rt.deferredResult = null;
   rt.processAlive = false;
   rt.sendReady = false;
   // Suppress the generic "unexpected exit" notice for a stop we initiated.

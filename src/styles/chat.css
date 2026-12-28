@@ -6,6 +6,73 @@
   background: var(--bg-app);
 }
 
+/* --------------------------------------------------------------------------
+   Permission-mode colours: the session page (header, transcript, approval dock,
+   composer) takes the accent of the session's current permission mode, like the
+   mode badge does. Auto keeps the app's default accent; Manual is neutral.
+   -------------------------------------------------------------------------- */
+#session-view[data-mode="default"] {
+  --accent: #9aa3b2;
+  --accent-hover: #b3bbc8;
+  --accent-soft: color-mix(in srgb, #9aa3b2 15%, transparent);
+  --accent-border: color-mix(in srgb, #9aa3b2 50%, transparent);
+}
+#session-view[data-mode="acceptEdits"] {
+  --accent: var(--green);
+  --accent-hover: color-mix(in srgb, var(--green) 82%, #fff);
+  --accent-soft: color-mix(in srgb, var(--green) 15%, transparent);
+  --accent-border: color-mix(in srgb, var(--green) 50%, transparent);
+}
+#session-view[data-mode="plan"] {
+  --accent: var(--blue);
+  --accent-hover: color-mix(in srgb, var(--blue) 82%, #fff);
+  --accent-soft: color-mix(in srgb, var(--blue) 15%, transparent);
+  --accent-border: color-mix(in srgb, var(--blue) 50%, transparent);
+}
+#session-view[data-mode="dontAsk"] {
+  --accent: var(--amber);
+  --accent-hover: color-mix(in srgb, var(--amber) 82%, #fff);
+  --accent-soft: color-mix(in srgb, var(--amber) 15%, transparent);
+  --accent-border: color-mix(in srgb, var(--amber) 50%, transparent);
+}
+#session-view[data-mode="bypassPermissions"] {
+  --accent: var(--red);
+  --accent-hover: color-mix(in srgb, var(--red) 82%, #fff);
+  --accent-soft: color-mix(in srgb, var(--red) 15%, transparent);
+  --accent-border: color-mix(in srgb, var(--red) 50%, transparent);
+}
+/* Light theme: "hover" darkens instead of lightening; Manual uses a darker neutral. */
+body[data-theme="light"] #session-view[data-mode="default"] {
+  --accent: #5f6c80;
+  --accent-hover: #4a5568;
+  --accent-soft: color-mix(in srgb, #5f6c80 12%, transparent);
+  --accent-border: color-mix(in srgb, #5f6c80 48%, transparent);
+}
+body[data-theme="light"] #session-view[data-mode="acceptEdits"] {
+  --accent-hover: color-mix(in srgb, var(--green) 82%, #000);
+}
+body[data-theme="light"] #session-view[data-mode="plan"] {
+  --accent-hover: color-mix(in srgb, var(--blue) 82%, #000);
+}
+body[data-theme="light"] #session-view[data-mode="dontAsk"] {
+  --accent-hover: color-mix(in srgb, var(--amber) 82%, #000);
+}
+body[data-theme="light"] #session-view[data-mode="bypassPermissions"] {
+  --accent-hover: color-mix(in srgb, var(--red) 82%, #000);
+}
+/* A thin mode-coloured line under the header makes the current mode visible at a glance. */
+#session-view[data-mode] #session-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), transparent 72%);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
 #session-header {
   height: 46px;
   flex: none;
@@ -1252,6 +1319,70 @@ body[data-theme="light"] .empty-logo {
 }
 
 /* AskUserQuestion */
+.ask-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ask-tabs::-webkit-scrollbar {
+  display: none;
+}
+.ask-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  padding: 8px 12px 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.3;
+  white-space: nowrap;
+  border-radius: 8px 8px 0 0;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.ask-tab:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.ask-tab.active {
+  color: var(--text);
+  font-weight: 650;
+}
+.ask-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+.ask-tab:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+}
+.ask-tab-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.ask-tab-dot.on {
+  background: var(--green);
+  border-color: var(--green);
+}
 .ask-questions {
   display: flex;
   flex-direction: column;
@@ -1261,6 +1392,9 @@ body[data-theme="light"] .empty-logo {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.ask-q[hidden] {
+  display: none;
 }
 .ask-tag {
   align-self: flex-start;

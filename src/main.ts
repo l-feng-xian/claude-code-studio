@@ -7,7 +7,7 @@ import "./styles/sessions.css";
 import "./styles/gitgraph.css";
 import "./styles/hud.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api } from "./backend";
+import { api, type UpdateCheckResult, type UpdatePullResult } from "./backend";
 import { initChat, resetRenderedTab, updateHeader } from "./chat";
 import { MODES, focusComposer, initComposer } from "./composer";
 import { resolveFileRef, sessionRefContext } from "./fileref";
@@ -161,6 +161,218 @@ async function boot(): Promise<void> {
       if (tab && state.active?.kind === "session" && document.activeElement === document.body) focusComposer();
     }, 60);
   }
+  startUpdateAutoCheck();
+}
+
+/* ------------------------------------------------------------------ */
+/* Incremental update: check GitHub for a newer version, show the      */
+/* "更新" badge on the settings button, pull it from the settings menu */
+/* ------------------------------------------------------------------ */
+
+const UPDATE_CHECK_TTL_MS = 10 * 60_000;
+const UPDATE_AUTO_INTERVAL_MS = 3 * 60 * 60_000;
+let updateInfo: UpdateCheckResult | null = null;
+let updateCheckedAt = 0;
+let updateError: string | null = null;
+let updateChecking = false;
+let updatePulling = false;
+let updatePullResult: UpdatePullResult | null = null;
+let updatePullError: string | null = null;
+let renderUpdateSection: (() => void) | null = null;
+let updateAutoStarted = false;
+
+function applyUpdateBadge(): void {
+  const btn = document.getElementById("btn-app-settings");
+  if (!btn) return;
+  const avail = !!updateInfo && updateInfo.available;
+  let badge = btn.querySelector<HTMLElement>(".update-badge");
+  if (avail) {
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = "update-badge";
+      badge.textContent = "更新";
+      btn.appendChild(badge);
+    }
+    btn.classList.add("has-update");
+    btn.title = `应用设置 · 有可用更新 v${updateInfo!.latest}（当前 v${updateInfo!.current}）`;
+  } else {
+    badge?.remove();
+    btn.classList.remove("has-update");
+    btn.title = "应用设置（通知 / 阅读 / 初始权限模式）";
+  }
+}
+
+async function checkForUpdate(force = false): Promise<void> {
+  if (updateChecking || updatePulling) return;
+  if (!force && updateInfo && Date.now() - updateCheckedAt < UPDATE_CHECK_TTL_MS) return;
+  updateChecking = true;
+  updateError = null;
+  renderUpdateSection?.();
+  try {
+    const res = await api.updateCheck();
+    if (updateInfo && updateInfo.latest !== res.latest) {
+      updatePullResult = null;
+      updatePullError = null;
+    }
+    updateInfo = res;
+    updateCheckedAt = Date.now();
+  } catch (err) {
+    updateError = err instanceof Error ? err.message : String(err);
+  } finally {
+    updateChecking = false;
+  }
+  applyUpdateBadge();
+  renderUpdateSection?.();
+}
+
+function startUpdateAutoCheck(): void {
+  if (updateAutoStarted) return;
+  updateAutoStarted = true;
+  void checkForUpdate();
+  window.setInterval(() => void checkForUpdate(), UPDATE_AUTO_INTERVAL_MS);
+}
+
+/** The package to download for a release: installer first, then portable exe, then any exe / zip. */
+function pickUpdateAsset(info: UpdateCheckResult): { name: string; url: string } | null {
+  const assets = info.assets || [];
+  if (!assets.length) return null;
+  const find = (re: RegExp) => assets.find((a) => re.test(a.name));
+  return find(/-setup\.exe$/i) || find(/portable.*\.exe$/i) || find(/\.exe$/i) || find(/\.zip$/i) || assets[0];
+}
+
+async function pullUpdate(): Promise<void> {
+  if (updatePulling || !updateInfo || !updateInfo.available) return;
+  updatePulling = true;
+  updatePullError = null;
+  updatePullResult = null;
+  const info = updateInfo;
+  renderUpdateSection?.();
+  try {
+    const asset = info.kind === "release" ? pickUpdateAsset(info) : null;
+    updatePullResult = await api.updatePull(info.kind, info.latest, asset?.name ?? null, asset?.url ?? null);
+  } catch (err) {
+    updatePullError = err instanceof Error ? err.message : String(err);
+  } finally {
+    updatePulling = false;
+  }
+  renderUpdateSection?.();
+  if (updatePullResult) void checkForUpdate(true);
+}
+
+/** The "版本与更新" block at the bottom of the app settings menu. */
+function addUpdateSection(menu: HTMLElement): void {
+  const sep = document.createElement("div");
+  sep.className = "menu-sep";
+  menu.appendChild(sep);
+  const box = document.createElement("div");
+  box.className = "settings-update";
+  menu.appendChild(box);
+  renderUpdateSection = () => {
+    const info = updateInfo;
+    const avail = !!info && info.available;
+    box.replaceChildren();
+
+    const head = document.createElement("div");
+    head.className = "settings-update-head";
+    const title = document.createElement("div");
+    title.className = "settings-label";
+    title.textContent = "版本与更新";
+    const ver = document.createElement("div");
+    ver.className = "settings-update-ver";
+    ver.textContent = `v${info?.current || "1.0.0"}`;
+    head.append(title, ver);
+    box.appendChild(head);
+
+    const status = document.createElement("div");
+    status.className = "settings-update-status";
+    const actions = document.createElement("div");
+    actions.className = "settings-update-actions";
+    const addBtn = (label: string, cls: string, fn: () => void, disabled = false) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `btn ${cls}`;
+      b.textContent = label;
+      b.disabled = disabled;
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        fn();
+      });
+      actions.appendChild(b);
+      return b;
+    };
+    const setBusy = (text: string) => {
+      status.classList.add("busy");
+      const spin = document.createElement("span");
+      spin.className = "mini-spin";
+      status.append(spin, document.createElement("span"));
+      (status.lastChild as HTMLElement).textContent = text;
+    };
+
+    if (updatePulling) {
+      setBusy("正在拉取更新…");
+      addBtn("拉取中…", "btn-primary", () => {}, true);
+    } else if (updatePullResult) {
+      const r = updatePullResult;
+      status.classList.add("ok");
+      if (r.kind === "source-git") {
+        status.textContent = r.updated
+          ? `已拉取最新代码：${r.before} → ${r.after}${r.version ? `（v${r.version}）` : ""}。重新构建并重启应用后生效。`
+          : `代码已是最新${r.after ? `（${r.after}）` : ""}。`;
+        if (r.root) addBtn("打开所在位置", "btn-ghost", () => void api.revealInExplorer(r.root!));
+      } else if (r.kind === "release") {
+        status.textContent = `已下载 v${r.version || info?.latest || ""} 更新包：${r.name || ""}。运行安装包即可完成更新。`;
+        if (r.path) addBtn("运行安装包", "btn-primary", () => void api.openExternalPath(r.path!).catch((e) => toast(String(e), "error")));
+      } else {
+        status.textContent = `已下载 v${r.version || info?.latest || ""} 源码包：${r.path || ""}`;
+        if (r.path) addBtn("打开", "btn-primary", () => void api.openExternalPath(r.path!).catch((e) => toast(String(e), "error")));
+      }
+      addBtn("重新检查", "btn-ghost", () => {
+        updatePullResult = null;
+        updatePullError = null;
+        void checkForUpdate(true);
+      });
+    } else if (updatePullError) {
+      status.classList.add("err");
+      status.textContent = `拉取更新失败：${updatePullError}`;
+      if (avail) addBtn("重试拉取", "btn-primary", () => void pullUpdate());
+      addBtn("重新检查", "btn-ghost", () => {
+        updatePullError = null;
+        void checkForUpdate(true);
+      });
+    } else if (updateChecking && !info) {
+      setBusy("正在检查更新…");
+    } else if (!info) {
+      status.classList.add("err");
+      status.textContent = `检查更新失败：${updateError || "未知错误"}`;
+      addBtn("重试", "btn-ghost", () => void checkForUpdate(true));
+    } else if (avail) {
+      status.classList.add("avail");
+      const dot = document.createElement("span");
+      dot.className = "upd-dot";
+      const txt = document.createElement("span");
+      txt.append("发现新版本 ");
+      const b = document.createElement("b");
+      b.textContent = `v${info.latest}`;
+      txt.append(b, info.kind === "repo" ? "（源码仓库）" : "");
+      status.append(dot, txt);
+      addBtn("拉取更新", "btn-primary upd-pull", () => void pullUpdate());
+      addBtn("重新检查", "btn-ghost", () => void checkForUpdate(true), updateChecking);
+    } else {
+      status.classList.add("idle");
+      status.textContent = updateError ? `检查更新失败：${updateError}` : "已是最新版本";
+      addBtn("检查更新", "btn-ghost", () => void checkForUpdate(true), updateChecking);
+    }
+    box.appendChild(status);
+    if (avail && info?.notes && info.notes.trim() && !updatePulling) {
+      const notes = document.createElement("div");
+      notes.className = "settings-update-notes";
+      notes.textContent = info.notes.trim().slice(0, 240);
+      box.appendChild(notes);
+    }
+    box.appendChild(actions);
+  };
+  renderUpdateSection();
+  void checkForUpdate();
 }
 
 function applyPersisted(p: PersistedState): void {
@@ -596,6 +808,7 @@ function openAppSettings(anchor: HTMLElement): void {
   addToggle("showTimestamps", "显示消息时间戳", "在消息旁显示发送时间");
   addContextThresholdSetting(menu);
   const consumeEscape = addPermissionModeSetting(menu);
+  addUpdateSection(menu);
   openPopover(anchor, menu, {
     align: "start",
     placement: "top",
@@ -603,6 +816,9 @@ function openAppSettings(anchor: HTMLElement): void {
     className: "app-settings-popover",
     // Escape first closes the open mode list; a second Escape closes the settings.
     onEscape: consumeEscape,
+    onClose: () => {
+      renderUpdateSection = null;
+    },
   });
 }
 
@@ -800,6 +1016,7 @@ function wireTitlebar(): void {
   if (settingsBtn) {
     settingsBtn.innerHTML = ico("gear");
     settingsBtn.addEventListener("click", () => openAppSettings(settingsBtn));
+    applyUpdateBadge();
   }
   applyReadingClasses();
   window.addEventListener("ccs-setting-changed", (ev) => {

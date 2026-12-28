@@ -495,6 +495,13 @@ export interface SessionRuntime {
   modeReq?: { id: string; mode: PermissionMode; prev: PermissionMode } | null;
   /** Counts mode picks, so an older rejected request cannot revert a newer choice. */
   modeSeq?: number;
+  /**
+   * A result that ended the current turn while inserted messages were still waiting to be taken
+   * up by the CLI (the CLI may start their turn just after that result). Kept until they are
+   * started, or until the grace timer shows the CLI never took them.
+   */
+  deferredResult?: { msg: any; success: boolean } | null;
+  resultHoldTimer?: number;
   /** The user asked for /compact; the next compact_boundary is theirs, not an automatic one. */
   compactRequested: boolean;
   /** Live activity for the status HUD (tools, agents, todos, run time, tokens). */

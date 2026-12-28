@@ -86,6 +86,8 @@ let lastStreamFlush = 0;
 interface AskState {
   selected: Map<number, Set<string>>;
   other: Map<number, string>;
+  /** Index of the question shown when there is more than one (the card uses tabs). */
+  active: number;
 }
 const askStates = new Map<string, AskState>();
 const denyReasons = new Map<string, string>();
@@ -2353,7 +2355,7 @@ function buildToolBody(
 function getAskState(requestId: string): AskState {
   let s = askStates.get(requestId);
   if (!s) {
-    s = { selected: new Map(), other: new Map() };
+    s = { selected: new Map(), other: new Map(), active: 0 };
     askStates.set(requestId, s);
   }
   return s;
@@ -2577,17 +2579,55 @@ function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, 
     });
     return answers;
   };
+  const isAnswered = (qi: number): boolean => !!(st.other.get(qi) || "").trim() || (st.selected.get(qi)?.size || 0) > 0;
+  const multiQ = questions.length > 1;
+  const tabs = el("div", "ask-tabs");
+  tabs.setAttribute("role", "tablist");
+  const tabBtns: HTMLButtonElement[] = [];
+  const qBoxes: HTMLElement[] = [];
+  const syncTabs = () => {
+    if (!multiQ) return;
+    const active = Math.min(Math.max(0, st.active || 0), questions.length - 1);
+    st.active = active;
+    tabBtns.forEach((b, i) => {
+      const on = i === active;
+      b.classList.toggle("active", on);
+      b.classList.toggle("answered", isAnswered(i));
+      b.setAttribute("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+      b.querySelector(".ask-tab-dot")?.classList.toggle("on", isAnswered(i));
+    });
+    qBoxes.forEach((box, i) => {
+      box.hidden = i !== active;
+    });
+  };
+  const setActive = (i: number) => {
+    st.active = ((i % questions.length) + questions.length) % questions.length;
+    syncTabs();
+  };
   const refreshSubmit = () => {
-    const all = questions.length > 0 && questions.every((q, qi) => !!(st.other.get(qi) || "").trim() || (st.selected.get(qi)?.size || 0) > 0);
+    const all = questions.length > 0 && questions.every((q, qi) => isAnswered(qi));
+    const missing = questions.reduce((n, q, qi) => n + (isAnswered(qi) ? 0 : 1), 0);
     submit.disabled = submitting || !all;
     submit.innerHTML = `${submitting ? `<span class="mini-spin"></span>` : ico("check")}<span>${submitting ? "正在提交…" : "提交回答"}</span>`;
-    hint.textContent = submitting ? "正在提交给 Claude…" : all ? "按 Enter 或点击提交" : questions.length ? "请先回答上面的每个问题" : "没有需要回答的问题";
+    hint.textContent = submitting
+      ? "正在提交给 Claude…"
+      : all
+        ? "按 Enter 或点击提交"
+        : !questions.length
+          ? "没有需要回答的问题"
+          : multiQ
+            ? `还有 ${missing} 个问题未回答，点击上方标签切换`
+            : "请先回答上面的问题";
     hint.classList.toggle("ready", all && !submitting);
+    syncTabs();
   };
 
   const qWrap = el("div", "ask-questions");
   questions.forEach((q, qi) => {
     const box = el("div", "ask-q");
+    box.dataset.q = String(qi);
+    box.setAttribute("role", "tabpanel");
     if (q.header) box.appendChild(el("div", "ask-tag", String(q.header)));
     box.appendChild(el("div", "ask-question", String(q.question || "")));
     const multi = !!q.multiSelect;
@@ -2652,9 +2692,40 @@ function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, 
       }
     });
     box.appendChild(otherInput);
+    qBoxes.push(box);
     qWrap.appendChild(box);
   });
+  // More than one question: a tab per question (its header as the label, e.g. "平台范围" /
+  // "本地清理"), so every question is reachable without scrolling through a long stack.
+  if (multiQ) {
+    questions.forEach((q, qi) => {
+      const tab = el("button", "ask-tab") as HTMLButtonElement;
+      tab.type = "button";
+      tab.setAttribute("role", "tab");
+      tab.title = String(q.question || q.header || `问题 ${qi + 1}`);
+      const dot = el("span", "ask-tab-dot");
+      dot.setAttribute("aria-hidden", "true");
+      const label = el("span", "ask-tab-label", String(q.header || `问题 ${qi + 1}`));
+      tab.append(dot, label);
+      tab.addEventListener("click", () => setActive(qi));
+      tab.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+          ev.preventDefault();
+          setActive(qi + 1);
+          tabBtns[st.active]?.focus();
+        } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+          ev.preventDefault();
+          setActive(qi - 1);
+          tabBtns[st.active]?.focus();
+        }
+      });
+      tabBtns.push(tab);
+      tabs.appendChild(tab);
+    });
+    body.appendChild(tabs);
+  }
   body.appendChild(qWrap);
+  if (multiQ) syncTabs();
 
   submit.addEventListener("click", () => {
     if (submit.disabled) return;

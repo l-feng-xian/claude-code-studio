@@ -94,6 +94,7 @@ export type AppEvent =
   | "session-permissions"
   | "session-running"
   | "session-draft"
+  | "files-changed"
   | "preview"
   | "toast"
   | "theme";

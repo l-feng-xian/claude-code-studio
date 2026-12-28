@@ -76,9 +76,58 @@ export function initSidebar(): void {
   });
   on("tabs", () => updateBadges());
   on("session-running", () => updateBadges());
+  // Claude edited or created files: refresh the folders that changed in the project tree.
+  on("files-changed", (p) => {
+    const paths = Array.isArray(p?.paths) ? p.paths.filter((x: unknown): x is string => typeof x === "string") : [];
+    if (paths.length) refreshChangedPaths(paths);
+  });
 
   applyLayout();
   applySidebarMode();
+  renderProjects();
+}
+
+/* ----------------------------- auto refresh ----------------------------- */
+
+let fileRefreshTimer: number | undefined;
+let fileRefreshTries = 0;
+
+function dirKeyOf(path: string): string {
+  return scopeKey(toForward(normalizePath(path))).replace(/\/+$/, "");
+}
+
+/**
+ * Claude wrote / edited files: drop the cached listing of each file's folder (for a new or removed
+ * top-level entry that is the project's own folder) and redraw the tree shortly after, keeping
+ * expanded folders and the scroll position.
+ */
+export function refreshChangedPaths(paths: string[]): void {
+  let touched = false;
+  for (const raw of paths) {
+    const file = normalizePath(raw);
+    if (!file) continue;
+    const dir = dirname(file);
+    if (!dir) continue;
+    state.dirCache.delete(dirKeyOf(dir));
+    touched = true;
+  }
+  if (!touched) return;
+  if (fileRefreshTimer) window.clearTimeout(fileRefreshTimer);
+  fileRefreshTries = 0;
+  fileRefreshTimer = window.setTimeout(applyFileRefresh, 450);
+}
+
+function applyFileRefresh(): void {
+  fileRefreshTimer = undefined;
+  // With the Sessions list showing the tree is not on screen; the cache is already invalidated
+  // and the tree is rebuilt fresh when switching back to Projects.
+  if (state.sidebarMode !== "projects" || !listEl) return;
+  // Wait a little while a popover / context menu is open so it does not lose its anchor.
+  if (document.querySelector("#popover-root .popover") && fileRefreshTries < 8) {
+    fileRefreshTries += 1;
+    fileRefreshTimer = window.setTimeout(applyFileRefresh, 600);
+    return;
+  }
   renderProjects();
 }
 

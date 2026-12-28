@@ -361,6 +361,9 @@ export function syncComposer(forceBind = false): void {
     }
   }
   renderAttachments(tab);
+  // The session page takes the colour of the current permission mode (see chat.css).
+  const sessionView = document.getElementById("session-view");
+  if (sessionView && sessionView.dataset.mode !== tab.mode) sessionView.dataset.mode = tab.mode;
   updateModelChip();
   updateContextChip(tab, rt);
   updateModeChip(tab);
@@ -1415,7 +1418,8 @@ async function openModeMenu(): Promise<void> {
         if (!ok) return;
       }
       changeMode(tab, m.value);
-      toast(`权限模式已切换为 ${m.label}`, "info", 1800);
+      const running = getRuntime(tab.id).running;
+      toast(running ? `权限模式已切换为 ${m.label}，当前任务立即按新权限执行` : `权限模式已切换为 ${m.label}`, "info", running ? 2400 : 1800);
     });
     menu.appendChild(b);
   }

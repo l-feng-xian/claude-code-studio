@@ -32,6 +32,38 @@ export interface SessionEvent {
   stderrTail?: string[];
 }
 
+export interface UpdateAsset {
+  name: string;
+  url: string;
+  size: number;
+}
+
+export interface UpdateCheckResult {
+  current: string;
+  latest: string;
+  available: boolean;
+  /** "release": latest GitHub release; "repo": no release yet, version from package.json on main. */
+  kind: "release" | "repo";
+  title: string;
+  notes: string;
+  htmlUrl: string;
+  assets: UpdateAsset[];
+}
+
+export interface UpdatePullResult {
+  ok: boolean;
+  kind: "release" | "source-git" | "source-zip";
+  path?: string;
+  name?: string;
+  root?: string;
+  before?: string;
+  after?: string;
+  updated?: boolean;
+  version?: string;
+  output?: string;
+  bytes?: number;
+}
+
 export interface PrepareConfig {
   tabId: string;
   cwd: string;
@@ -135,6 +167,12 @@ export const api = {
     invoke<GitFileDiff>("git_file_diff", { repo, base, target, path, oldPath: oldPath ?? null }),
   gitAction: (repo: string, action: string, params: Record<string, any> = {}) =>
     invoke<{ ok: boolean; output: string }>("git_action", { repo, action, params }),
+
+  /** Ask GitHub whether a newer version exists (latest release, or package.json on main). */
+  updateCheck: () => invoke<UpdateCheckResult>("update_check"),
+  /** Fetch the update: downloads a release asset, or pulls the source checkout / archive. */
+  updatePull: (kind: string, version: string, assetName?: string | null, assetUrl?: string | null) =>
+    invoke<UpdatePullResult>("update_pull", { kind, version, assetName: assetName ?? null, assetUrl: assetUrl ?? null }),
 
   onSessionEvent: (handler: (ev: SessionEvent) => void): Promise<UnlistenFn> =>
     listen<SessionEvent>("cc://session", (e) => handler(e.payload)),
