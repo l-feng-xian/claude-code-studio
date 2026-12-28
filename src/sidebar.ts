@@ -513,9 +513,7 @@ function openProjectMenu(anchor: HTMLElement, project: Project): void {
     invalidateDir(project.path);
     renderProjects();
   });
-  addItem("folderOpen", "在资源管理器中显示", () => {
-    void api.revealInExplorer(project.path).catch((e) => toast(`无法打开：${e}`, "error"));
-  });
+  addItem("folderOpen", "在文件资源管理器中显示", () => void revealInExplorer(project.path));
   addItem("copy", "复制项目路径", () => void copyText(project.path, "已复制项目路径"));
   sep();
   addItem("trash", "从列表移除项目", () => void removeProject(project), true);
@@ -551,6 +549,7 @@ function openProjectContextMenu(x: number, y: number, project: Project): void {
     renderProjects();
   });
   addItem("branch", "Git Graph（Git 图谱）", () => openGitGraph(project.path));
+  addItem("folderOpen", "在文件资源管理器中显示", () => void revealInExplorer(project.path));
   addItem("copy", "复制项目路径", () => void copyText(project.path, "已复制项目路径"));
   sep();
   addItem("trash", "从列表移除项目", () => void removeProject(project), { danger: true });
@@ -605,6 +604,11 @@ export async function removeProject(project: Project): Promise<void> {
 }
 
 /* ----------------------------- file tree ----------------------------- */
+
+/** Open Explorer at a folder, or show a file selected in its folder. */
+function revealInExplorer(path: string): void {
+  void api.revealPath(path).catch((e) => toast(`无法打开文件资源管理器：${e}`, "error", 4200));
+}
 
 export function invalidateDir(root: string): void {
   const rootKey = scopeKey(toForward(normalizePath(root))).replace(/\/+$/, "");
@@ -692,6 +696,7 @@ function openTreeMenu(x: number, y: number, project: Project, entry: DirEntry): 
   addItem("external", "打开预览", () => {
     window.dispatchEvent(new CustomEvent("ccs-open-file", { detail: { path: entry.path, projectId: project.id } }));
   });
+  addItem("folderOpen", "在文件资源管理器中显示", () => void revealInExplorer(entry.path));
   addItem("copy", "复制", () => {
     treeClip = { path: entry.path, name: entry.name, isDir: entry.isDir, cut: false };
     toast(`已复制“${entry.name}”，在目标文件夹上右键粘贴`, "success", 2000);

@@ -2232,6 +2232,32 @@ pub fn write_text_file(path: String, content: String) -> Result<Value, String> {
     Ok(json!({ "path": path, "size": bytes.len() as u64 }))
 }
 
+/// Opens Windows Explorer at `path`: a folder is opened itself; a file is shown selected in its folder.
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    let meta = fs::metadata(p).map_err(|e| format!("路径不存在：{e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if meta.is_dir() {
+            cmd.arg(p);
+        } else {
+            // explorer takes the path to select as one quoted argument after `/select,`.
+            cmd.raw_arg(format!("/select,\"{}\"", p.display()));
+        }
+        cmd.spawn()
+            .map_err(|e| format!("无法打开文件资源管理器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (meta, p);
+        Err("仅在 Windows 上支持在文件资源管理器中显示".to_string())
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* File-reference lookup + HUD environment counts                      */
 /* ------------------------------------------------------------------ */

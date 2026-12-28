@@ -207,4 +207,6 @@ export const api = {
   openExternalUrl: (url: string) => openUrl(url),
   openExternalPath: (path: string) => openPath(path),
   revealInExplorer: (path: string) => openPath(path),
+  /** Show a folder in Explorer, or a file selected inside its folder. */
+  revealPath: (path: string) => invoke<void>("reveal_in_explorer", { path }),
 };
