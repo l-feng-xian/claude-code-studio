@@ -2258,6 +2258,20 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
+/// Opens a file or folder with the system default program: a folder in Explorer, an `.exe` by
+/// running it (e.g. the downloaded update installer), anything else with its associated app.
+///
+/// Done in Rust rather than through the opener plugin's `open_path` IPC: that command only allows
+/// paths inside its capability scope, which by default is empty, so the downloaded installer under
+/// the app's local data folder (`…\AppData\Local\com.claudecodestudio.app\updates\…`) was refused
+/// with "Not allowed to open path". The path has to exist; no other restriction applies.
+#[tauri::command]
+pub fn open_external_path(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    fs::metadata(p).map_err(|e| format!("路径不存在：{e}"))?;
+    tauri_plugin_opener::open_path(p, None::<&str>).map_err(|e| format!("无法打开：{e}"))
+}
+
 /* ------------------------------------------------------------------ */
 /* File-reference lookup + HUD environment counts                      */
 /* ------------------------------------------------------------------ */

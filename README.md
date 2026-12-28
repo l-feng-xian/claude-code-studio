@@ -195,7 +195,7 @@ npm run tauri build      # 构建 release 与 NSIS 安装包
 构建产物：
 
 - 可执行文件：`src-tauri/target/release/claude-code-studio.exe`
-- 安装包：`src-tauri/target/release/bundle/nsis/Claude Code Studio_1.1.2_x64-setup.exe`
+- 安装包：`src-tauri/target/release/bundle/nsis/Claude Code Studio_1.1.3_x64-setup.exe`
 
 前端单独校验：`npm run build`（`tsc --noEmit && vite build`）；后端单独校验：`cd src-tauri && cargo check`。
 

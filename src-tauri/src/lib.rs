@@ -150,6 +150,7 @@ pub fn run() {
             fsops::fs_rename,
             fsops::write_text_file,
             fsops::reveal_in_explorer,
+            fsops::open_external_path,
             fsops::fork_session_transcript,
             fsops::paths_exist,
             fsops::hud_config_counts,

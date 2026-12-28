@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openPath, openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { TEXT_FILE_EXTS } from "./util";
 import type {
   ClaudeInfo,
@@ -205,8 +205,14 @@ export const api = {
     return Array.isArray(res) ? res : [res];
   },
   openExternalUrl: (url: string) => openUrl(url),
-  openExternalPath: (path: string) => openPath(path),
-  revealInExplorer: (path: string) => openPath(path),
+  /**
+   * Open a file or folder with the system default program (folders in Explorer, `.exe` by running
+   * it, e.g. the downloaded update installer). Done in Rust: the opener plugin's `openPath` only
+   * permits its capability scope, which is empty by default, so app-data paths were refused.
+   */
+  openExternalPath: (path: string) => invoke<void>("open_external_path", { path }),
+  /** Show a folder in Explorer. */
+  revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
   /** Show a folder in Explorer, or a file selected inside its folder. */
   revealPath: (path: string) => invoke<void>("reveal_in_explorer", { path }),
 };
