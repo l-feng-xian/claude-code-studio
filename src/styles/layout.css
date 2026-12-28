@@ -870,9 +870,6 @@ body[data-theme="light"] .welcome-logo {
 }
 
 /* App settings popover */
-.app-settings-menu {
-  padding: 4px;
-}
 .settings-toggle {
   display: flex;
   align-items: flex-start;
@@ -904,11 +901,253 @@ body[data-theme="light"] .welcome-logo {
 }
 .settings-desc {
   font-size: 11px;
-  line-height: 1.45;
+  line-height: 1.4;
   color: var(--text-3);
 }
+
+/* The app settings panel: a fixed header and a scrollable body of grouped cards, so the
+   same layout works on a small window without anything being cut off. */
 .app-settings-popover {
-  overflow: visible;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 14px;
+  max-height: calc(100vh - 20px);
+}
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 24px);
+  min-height: 0;
+}
+.settings-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 10px 11px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bg-elev-2) 75%, transparent), transparent);
+}
+.settings-head-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.settings-head-ico .ico {
+  width: 16px;
+  height: 16px;
+}
+.settings-head-texts {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.settings-head-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--text);
+}
+.settings-head-sub {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--text-3);
+}
+.settings-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.settings-close .ico {
+  width: 13px;
+  height: 13px;
+}
+.settings-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.settings-group {
+  flex: none;
+  background: color-mix(in srgb, var(--bg-app) 72%, var(--bg-elev));
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  padding-bottom: 2px;
+  overflow: hidden;
+}
+.settings-group-title {
+  padding: 7px 12px 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  min-width: 0;
+}
+.settings-row + .settings-row {
+  border-top: 1px solid var(--border-soft);
+}
+.settings-row.is-clickable {
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.1s ease;
+}
+.settings-row.is-clickable:hover {
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
+}
+.settings-row .settings-texts {
+  flex: 1 1 auto;
+  gap: 2px;
+}
+.settings-row .settings-label {
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.35;
+  color: var(--text);
+}
+.settings-row .settings-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.settings-row-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--bg-elev-2);
+  color: var(--text-2);
+}
+.settings-row-ico .ico {
+  width: 15px;
+  height: 15px;
+}
+.settings-row-ico.tone-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.settings-row-ico.tone-blue {
+  background: color-mix(in srgb, var(--blue) 15%, transparent);
+  color: var(--blue);
+}
+.settings-row-ico.tone-purple {
+  background: color-mix(in srgb, var(--purple) 15%, transparent);
+  color: var(--purple);
+}
+.settings-row-ico.tone-green {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.settings-row-ico.tone-amber {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+/* The permission-mode row tints its tile with the current mode's colour. */
+.settings-row-ico.mode-ico {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+/* The rows that carry a control underneath (segmented threshold, mode select, update). */
+.settings-row.is-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding-bottom: 10px;
+}
+.settings-row-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.settings-row.is-stack .settings-select {
+  margin-top: 0;
+  width: 100%;
+}
+.settings-row.is-stack .seg-control {
+  margin-top: 0;
+  align-self: stretch;
+  display: flex;
+}
+.settings-row.is-stack .seg-btn {
+  flex: 1 1 0;
+  height: 26px;
+  padding: 0 6px;
+}
+/* Switches: a small pill instead of the native checkbox. */
+.switch {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-active);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #c9ccd3;
+  transition: transform 0.15s ease, background 0.15s ease;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+.switch:hover {
+  border-color: var(--text-3);
+}
+.switch:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.switch:checked::after {
+  transform: translateX(14px);
+  background: #fff;
+}
+.switch:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
 }
 
 /* "更新" badge on the settings button when a newer version is available */
@@ -951,19 +1190,28 @@ body[data-theme="light"] .welcome-logo {
 .settings-update {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 8px 8px 6px;
+  gap: 6px;
+  padding: 2px 12px 10px;
 }
 .settings-update-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+.settings-update-head .settings-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-2);
+}
 .settings-update-ver {
-  font-size: 11px;
+  font-size: 10.5px;
   font-family: var(--font-mono);
-  color: var(--text-3);
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-2);
 }
 .settings-update-status {
   display: flex;
@@ -1024,17 +1272,6 @@ body[data-theme="light"] .welcome-logo {
   font-size: 11.5px;
   height: 26px;
 }
-.settings-select-row {
-  display: flex;
-  flex-direction: column;
-  margin-top: 4px;
-  padding: 10px 8px 8px;
-  border-top: 1px solid var(--border-soft);
-}
-.settings-select-row .settings-label {
-  font-weight: 500;
-}
-
 /* The mode select: a trigger in the app's style, and its list of modes with icons */
 .settings-select {
   display: flex;
@@ -1095,8 +1332,10 @@ body[data-theme="light"] .welcome-logo {
 }
 
 .settings-select-panel {
-  position: absolute;
-  z-index: 3;
+  /* Fixed to the viewport (coordinates set from JS) so it is never clipped by, or scrolls with,
+     the settings list on small windows. */
+  position: fixed;
+  z-index: 400;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -1187,4 +1426,14 @@ body[data-theme="light"] .welcome-logo {
   background: var(--bg-elev-2);
   color: var(--text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+.settings-row.is-stack .seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+/* On the light theme the off knob needs to be lighter than its track. */
+body[data-theme="light"] .switch::after {
+  background: #fff;
 }

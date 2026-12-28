@@ -260,14 +260,11 @@ async function pullUpdate(): Promise<void> {
   if (updatePullResult) void checkForUpdate(true);
 }
 
-/** The "版本与更新" block at the bottom of the app settings menu. */
-function addUpdateSection(menu: HTMLElement): void {
-  const sep = document.createElement("div");
-  sep.className = "menu-sep";
-  menu.appendChild(sep);
+/** The "版本与更新" block at the bottom of the app settings panel. */
+function addUpdateSection(group: HTMLElement): void {
   const box = document.createElement("div");
   box.className = "settings-update";
-  menu.appendChild(box);
+  group.appendChild(box);
   renderUpdateSection = () => {
     const info = updateInfo;
     const avail = !!info && info.available;
@@ -277,7 +274,7 @@ function addUpdateSection(menu: HTMLElement): void {
     head.className = "settings-update-head";
     const title = document.createElement("div");
     title.className = "settings-label";
-    title.textContent = "版本与更新";
+    title.textContent = "当前版本";
     const ver = document.createElement("div");
     ver.className = "settings-update-ver";
     ver.textContent = `v${info?.current || "1.0.0"}`;
@@ -778,19 +775,62 @@ function openAppSettings(anchor: HTMLElement): void {
     closePopover();
     return;
   }
-  const menu = document.createElement("div");
-  menu.className = "menu app-settings-menu";
+  // A fixed header + a scrollable body of grouped cards, so the panel stays usable on a
+  // small window (nothing is cut off; the long list scrolls inside the body).
+  const panel = document.createElement("div");
+  panel.className = "settings-panel";
+
   const head = document.createElement("div");
-  head.className = "menu-section";
-  head.textContent = "应用设置";
-  menu.appendChild(head);
-  const addToggle = (key: "systemNotifications" | "focusView" | "pinPrompt" | "showTimestamps", label: string, desc: string) => {
+  head.className = "settings-head";
+  const headIco = document.createElement("span");
+  headIco.className = "settings-head-ico";
+  headIco.innerHTML = ico("gear");
+  const headTexts = document.createElement("div");
+  headTexts.className = "settings-head-texts";
+  const headTitle = document.createElement("div");
+  headTitle.className = "settings-head-title";
+  headTitle.textContent = "应用设置";
+  const headSub = document.createElement("div");
+  headSub.className = "settings-head-sub";
+  headSub.textContent = "偏好修改即时生效并自动保存";
+  headTexts.append(headTitle, headSub);
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "settings-close";
+  closeBtn.title = "关闭";
+  closeBtn.setAttribute("aria-label", "关闭设置");
+  closeBtn.innerHTML = ico("close");
+  closeBtn.addEventListener("click", () => closePopover());
+  head.append(headIco, headTexts, closeBtn);
+  panel.appendChild(head);
+
+  const body = document.createElement("div");
+  body.className = "settings-body";
+  panel.appendChild(body);
+
+  const addGroup = (title: string): HTMLElement => {
+    const group = document.createElement("section");
+    group.className = "settings-group";
+    const t = document.createElement("div");
+    t.className = "settings-group-title";
+    t.textContent = title;
+    group.appendChild(t);
+    body.appendChild(group);
+    return group;
+  };
+  const addToggle = (
+    parent: HTMLElement,
+    key: "systemNotifications" | "focusView" | "pinPrompt" | "showTimestamps",
+    icon: string,
+    tone: string,
+    label: string,
+    desc: string,
+  ) => {
     const row = document.createElement("label");
-    row.className = "settings-toggle";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.checked = getBoolSetting(key);
-    cb.addEventListener("change", () => setBoolSetting(key, cb.checked));
+    row.className = "settings-row is-clickable";
+    const ic = document.createElement("span");
+    ic.className = `settings-row-ico tone-${tone}`;
+    ic.innerHTML = ico(icon);
     const texts = document.createElement("span");
     texts.className = "settings-texts";
     const l = document.createElement("span");
@@ -800,20 +840,39 @@ function openAppSettings(anchor: HTMLElement): void {
     d.className = "settings-desc";
     d.textContent = desc;
     texts.append(l, d);
-    row.append(cb, texts);
-    menu.appendChild(row);
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "switch";
+    cb.checked = getBoolSetting(key);
+    cb.setAttribute("aria-label", label);
+    cb.addEventListener("change", () => setBoolSetting(key, cb.checked));
+    row.append(ic, texts, cb);
+    parent.appendChild(row);
   };
-  addToggle("systemNotifications", "系统通知", "Claude 完成任务或需要你确认/回答/审阅计划时发送系统通知（前台、后台都会发送），点击通知可定位到对应会话");
-  addToggle("focusView", "专注视图", "折叠工具调用与活动行，只突出你的提问和 Claude 的回复；点击单个工具行仍可展开");
-  addToggle("pinPrompt", "置顶提问", "向上滚动查看回复时，在会话顶部固定显示当前提问，点击可回到提问位置");
-  addToggle("showTimestamps", "显示消息时间戳", "在消息旁显示发送时间");
-  addContextThresholdSetting(menu);
-  const consumeEscape = addPermissionModeSetting(menu);
-  addUpdateSection(menu);
-  openPopover(anchor, menu, {
+
+  const readGroup = addGroup("界面与阅读");
+  addToggle(
+    readGroup,
+    "systemNotifications",
+    "bell",
+    "blue",
+    "系统通知",
+    "任务完成或需要确认、回答、审阅计划时发送系统通知，点击通知可定位到对应会话",
+  );
+  addToggle(readGroup, "focusView", "eye", "purple", "专注视图", "折叠工具调用与活动行，只突出你的提问和 Claude 的回复；点击单个工具行仍可展开");
+  addToggle(readGroup, "pinPrompt", "pin", "green", "置顶提问", "向上滚动查看回复时，在会话顶部固定显示当前提问，点击可回到提问位置");
+  addToggle(readGroup, "showTimestamps", "clock", "amber", "显示消息时间戳", "在消息旁显示发送时间");
+
+  const sessionGroup = addGroup("会话与上下文");
+  addContextThresholdSetting(sessionGroup);
+  const consumeEscape = addPermissionModeSetting(sessionGroup);
+  const updateGroup = addGroup("版本与更新");
+  addUpdateSection(updateGroup);
+
+  openPopover(anchor, panel, {
     align: "start",
     placement: "top",
-    width: 320,
+    width: 360,
     className: "app-settings-popover",
     // Escape first closes the open mode list; a second Escape closes the settings.
     onEscape: consumeEscape,
@@ -827,9 +886,14 @@ function openAppSettings(anchor: HTMLElement): void {
  * "上下文占比显示阈值": the usage ring next to the composer's «+» only appears once usage
  * passes this share of the window (always / 30% / 50% / 70%). Clicking the ring compacts.
  */
-function addContextThresholdSetting(menu: HTMLElement): void {
+function addContextThresholdSetting(group: HTMLElement): void {
   const row = document.createElement("div");
-  row.className = "settings-select-row";
+  row.className = "settings-row is-stack";
+  const top = document.createElement("div");
+  top.className = "settings-row-top";
+  const ic = document.createElement("span");
+  ic.className = "settings-row-ico tone-amber";
+  ic.innerHTML = ico("sliders");
   const texts = document.createElement("div");
   texts.className = "settings-texts";
   const label = document.createElement("div");
@@ -837,8 +901,9 @@ function addContextThresholdSetting(menu: HTMLElement): void {
   label.textContent = "上下文占比显示阈值";
   const desc = document.createElement("div");
   desc.className = "settings-desc";
-  desc.textContent = "占用超过该比例后，输入框下方显示上下文圆环；点击圆环可立即压缩上下文（/compact）";
+  desc.textContent = "上下文占用超过该比例后才显示圆环；点击圆环可立即压缩上下文（/compact）";
   texts.append(label, desc);
+  top.append(ic, texts);
   const seg = document.createElement("div");
   seg.className = "seg-control";
   seg.setAttribute("role", "group");
@@ -855,8 +920,8 @@ function addContextThresholdSetting(menu: HTMLElement): void {
     });
     seg.appendChild(b);
   }
-  row.append(texts, seg);
-  menu.appendChild(row);
+  row.append(top, seg);
+  group.appendChild(row);
 }
 
 /**
@@ -864,12 +929,16 @@ function addContextThresholdSetting(menu: HTMLElement): void {
  * and what it means, the current one is ticked. Returns the handler that closes
  * the list when it is open.
  */
-function addPermissionModeSetting(menu: HTMLElement): () => boolean {
+function addPermissionModeSetting(group: HTMLElement): () => boolean {
   // Manual is the default, so it leads; the rest keep the composer's order.
   const modes = [...MODES].sort((a, b) => (a.value === "default" ? -1 : b.value === "default" ? 1 : 0));
   const row = document.createElement("div");
-  row.className = "settings-select-row";
+  row.className = "settings-row is-stack";
 
+  const top = document.createElement("div");
+  top.className = "settings-row-top";
+  const rowIco = document.createElement("span");
+  rowIco.className = "settings-row-ico";
   const texts = document.createElement("div");
   texts.className = "settings-texts";
   const label = document.createElement("label");
@@ -879,6 +948,7 @@ function addPermissionModeSetting(menu: HTMLElement): () => boolean {
   desc.className = "settings-desc";
   desc.textContent = "新建会话时使用的权限模式，不影响已有会话";
   texts.append(label, desc);
+  top.append(rowIco, texts);
 
   const btn = document.createElement("button");
   btn.type = "button";
@@ -886,10 +956,13 @@ function addPermissionModeSetting(menu: HTMLElement): () => boolean {
   btn.setAttribute("aria-haspopup", "listbox");
   btn.setAttribute("aria-expanded", "false");
   let panel: HTMLElement | null = null;
+  let detachPanel: (() => void) | null = null;
 
   const current = () => modes.find((m) => m.value === getInitialPermissionMode()) || modes[0];
   const renderValue = (): void => {
     const m = current();
+    rowIco.className = `settings-row-ico mode-ico mode-${m.value}`;
+    rowIco.innerHTML = ico(m.icon);
     const ic = document.createElement("span");
     ic.className = `ss-ico mode-ico mode-${m.value}`;
     ic.innerHTML = ico(m.icon);
@@ -904,6 +977,8 @@ function addPermissionModeSetting(menu: HTMLElement): () => boolean {
   };
   const closePanel = (refocus: boolean): void => {
     if (!panel) return;
+    detachPanel?.();
+    detachPanel = null;
     panel.remove();
     panel = null;
     btn.setAttribute("aria-expanded", "false");
@@ -949,16 +1024,27 @@ function addPermissionModeSetting(menu: HTMLElement): () => boolean {
       check.innerHTML = m.value === selected ? ico("check") : "";
       o.append(ic, body, check);
       o.addEventListener("click", () => choose(m));
-      o.addEventListener("pointerenter", () => o.focus());
+      o.addEventListener("pointerenter", () => o.focus({ preventScroll: true }));
       list.appendChild(o);
     });
-    // The list overlays the switches, directly above its trigger.
+    // The list is fixed to the viewport, so it is never clipped by the scrollable body or
+    // carried away when the body scrolls; it opens directly below its trigger, or above it
+    // when there is more room there.
     pop.appendChild(panel);
-    const pr = pop.getBoundingClientRect();
     const br = btn.getBoundingClientRect();
-    panel.style.left = `${Math.round(br.left - pr.left)}px`;
-    panel.style.width = `${Math.round(br.width)}px`;
-    panel.style.bottom = `${Math.round(pr.bottom - br.top + 6)}px`;
+    const margin = 8;
+    const width = Math.round(Math.min(Math.max(br.width, 240), window.innerWidth - margin * 2));
+    panel.style.width = `${width}px`;
+    const maxH = Math.max(120, window.innerHeight - margin * 2);
+    panel.style.maxHeight = `${maxH}px`;
+    panel.style.overflowY = "auto";
+    const ph = panel.offsetHeight;
+    let top = br.bottom + 6;
+    if (top + ph > window.innerHeight - margin) top = br.top - ph - 6;
+    top = Math.max(margin, Math.min(top, window.innerHeight - ph - margin));
+    const left = Math.max(margin, Math.min(Math.round(br.left), window.innerWidth - width - margin));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${Math.round(top)}px`;
     btn.setAttribute("aria-expanded", "true");
     btn.classList.add("open");
     panel.addEventListener("keydown", (ev) => {
@@ -970,28 +1056,35 @@ function addPermissionModeSetting(menu: HTMLElement): () => boolean {
         closePanel(true);
       } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
-        opts[(idx + (ev.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length]?.focus();
+        opts[(idx + (ev.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length]?.focus({ preventScroll: true });
       } else if (ev.key === "Tab") {
         closePanel(false);
       }
     });
-    // A press anywhere else in the settings (on a switch, outside the list) closes it.
-    pop.addEventListener(
-      "pointerdown",
-      (ev) => {
-        const t = ev.target as Node;
-        if (panel && !panel.contains(t) && !btn.contains(t)) closePanel(false);
-      },
-      true,
-    );
-    window.setTimeout(() => list.querySelector<HTMLElement>(".ss-option.selected")?.focus(), 0);
+    // A press anywhere else (on a switch, outside the list) or scrolling the panel's body
+    // closes the list; listeners live only while it is open.
+    const onDocDown = (ev: PointerEvent) => {
+      const t = ev.target as Node;
+      if (panel && !panel.contains(t) && !btn.contains(t)) closePanel(false);
+    };
+    const onScroll = (ev: Event) => {
+      const t = ev.target as Node;
+      if (panel && !panel.contains(t)) closePanel(false);
+    };
+    document.addEventListener("pointerdown", onDocDown, true);
+    pop.addEventListener("scroll", onScroll, true);
+    detachPanel = () => {
+      document.removeEventListener("pointerdown", onDocDown, true);
+      pop.removeEventListener("scroll", onScroll, true);
+    };
+    window.setTimeout(() => list.querySelector<HTMLElement>(".ss-option.selected")?.focus({ preventScroll: true }), 0);
   };
   btn.addEventListener("click", () => (panel ? closePanel(true) : openPanel()));
   label.addEventListener("click", () => btn.click());
 
   renderValue();
-  row.append(texts, btn);
-  menu.appendChild(row);
+  row.append(top, btn);
+  group.appendChild(row);
   return () => {
     if (!panel) return false;
     closePanel(true);
