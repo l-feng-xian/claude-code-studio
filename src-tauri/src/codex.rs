@@ -23,6 +23,8 @@ pub struct Codex {
     pending: HashMap<String, Value>,
     approvals: HashMap<String, Value>,
     last_text: String,
+    compacting: bool,
+    usage: Option<Value>,
     started: i64,
 }
 
@@ -35,7 +37,14 @@ fn input(content: &[Value], history: Option<&str>) -> Result<Vec<Value>> {
         let src = &block["source"];
         items.push(match block["type"].as_str() {
             Some("text") => json!({"type":"text","text":block["text"]}),
-            Some("document") if src["type"]=="text" => json!({"type":"text","text":format!("附件 {}\n{}", block["title"],src["data"].as_str().unwrap_or_default())}),
+            Some("document") if src["type"]=="file" && src["media_type"]=="application/pdf" => {
+                let path = std::path::Path::new(src["path"].as_str().unwrap_or_default());
+                if !path.is_absolute() || !path.is_file() {
+                    return Err("PDF 路径无效或文件已移动，请重新选择".into());
+                }
+                json!({"type":"text","text":format!("PDF 本地文件路径为 {}，请使用本地工具读取。",src["path"])})
+            }
+            Some("document") if src["type"]=="text" => json!({"type":"text","text":format!("附件 {}\n{}", block["title"].as_str().unwrap_or("file"),src["data"].as_str().unwrap_or_default())}),
             Some("image") => json!({"type":"image","url":format!("data:{};base64,{}",src["media_type"].as_str().unwrap_or("image/png"),src["data"].as_str().unwrap_or_default())}),
             _ => return Err("Codex 支持文本和图片附件，请移除 PDF 后重试".into())
         });
@@ -58,6 +67,53 @@ fn thread_request(cfg: &SessionConfig, thread: Option<&str>) -> Value {
 
 fn stream(event: Value) -> Value {
     json!({"type":"stream_event","event":event})
+}
+
+// Keep the file reference in history. Escape Markdown delimiters and URL
+// fragments without embedding the generated image bytes in every replay.
+pub(crate) fn generated_image(item: &Value) -> Option<String> {
+    let path = item["savedPath"]
+        .as_str()
+        .or_else(|| item["saved_path"].as_str())?;
+    if path.is_empty() || path.contains(['\r', '\n']) {
+        return None;
+    }
+    let path = path
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('&', "%26");
+    Some(format!("![Codex 生成的图片](<{path}>)"))
+}
+
+fn tool_content(output: &Value) -> Value {
+    if let Some(items) = output["content"]
+        .as_array()
+        .filter(|items| items.iter().any(|i| i["type"] == "image"))
+    {
+        return Value::Array(
+            items
+                .iter()
+                .map(|item| {
+                    if item["type"] == "image" {
+                        json!({"type":"image","source":{"type":"base64","data":item["data"],
+                    "media_type":item["mimeType"].as_str().unwrap_or("image/png")}})
+                    } else if item["type"] == "text" {
+                        item.clone()
+                    } else {
+                        json!({"type":"text","text":item.to_string()})
+                    }
+                })
+                .collect(),
+        );
+    }
+    output
+        .as_str()
+        .map(|s| json!(s))
+        .unwrap_or_else(|| json!(output.to_string()))
 }
 
 #[cfg(test)]
@@ -117,6 +173,7 @@ mod tests {
             json!({"method":"item/started","params":{"item":{"id":"m","type":"agentMessage"}}}),
             json!({"method":"item/agentMessage/delta","params":{"delta":"ok"}}),
             json!({"method":"item/completed","params":{"item":{"id":"m","type":"agentMessage","text":"ok"}}}),
+            json!({"method":"item/completed","params":{"item":{"id":"img","type":"imageGeneration","savedPath":"C:\\out\\test #1.png"}}}),
             json!({"method":"turn/completed","params":{"turn":{"id":"one","status":"completed"}}}),
         ] {
             bridge.receive(&sent, message, &tx).unwrap();
@@ -125,7 +182,11 @@ mod tests {
         assert_eq!(events[2]["event"]["delta"]["text"], "ok");
         assert_eq!(events.last().unwrap()["subtype"], "success");
         let history = bridge.db.merge("studio", None, "project").unwrap();
-        assert_eq!(history["events"].as_array().unwrap().len(), 2);
+        assert_eq!(history["events"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            history["events"][2]["message"]["content"][0]["text"],
+            "![Codex 生成的图片](<C:/out/test %231.png>)"
+        );
         assert!(!history.to_string().contains("previous"));
         assert_eq!(
             bridge
@@ -150,6 +211,70 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn tool_images_survive_replay() {
+        let content = tool_content(&json!({"content":[{"type":"text","text":"ok"},
+            {"type":"image","data":"YWJj","mimeType":"image/webp"}]}));
+        let saved =
+            crate::fsops::trim_transcript_event(&json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"tool","content":content}
+            ]}}))
+            .unwrap();
+        let blocks = &saved["message"]["content"][0]["content"];
+        assert_eq!(blocks[0]["text"], "ok");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/webp");
+        assert_eq!(blocks[1]["source"]["data"], "YWJj");
+    }
+
+    #[test]
+    fn compact_resumes_native_thread_and_routes_status_without_sending_chat() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let cfg: SessionConfig = serde_json::from_value(json!({
+            "provider":"codex","tabId":"tab","cwd":"project","conversationId":"studio"
+        }))
+        .unwrap();
+        let mut db = History::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        db.begin("studio", "project", "project", "test", Some("native"), &[])
+            .unwrap();
+        let mut bridge = Codex::new(db, &cfg).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        bridge
+            .send(
+                &sent,
+                vec![json!({"type":"codex_compact"})],
+                Some("client".into()),
+            )
+            .unwrap();
+        for event in [
+            json!({"id":"init","result":{}}),
+            json!({"id":"thread","result":{"thread":{"id":"native"}}}),
+            json!({"id":"compact","result":{}}),
+            json!({"method":"turn/started","params":{"threadId":"native","turn":{"id":"tc"}}}),
+            json!({"method":"turn/plan/updated","params":{"threadId":"other","plan":[]}}),
+            json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":17}}}}),
+            json!({"method":"turn/plan/updated","params":{"threadId":"native","plan":[{"step":"check","status":"inProgress"}]}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"native","turnId":"tc","tokenUsage":{"last":{"totalTokens":23}}}}),
+            json!({"method":"item/completed","params":{"item":{"type":"contextCompaction"}}}),
+            json!({"method":"turn/completed","params":{"turn":{"id":"tc","status":"completed"}}}),
+        ] {
+            bridge.receive(&sent, event, &tx).unwrap();
+        }
+        let written = sent.borrow();
+        assert_eq!(written.last().unwrap()["method"], "thread/compact/start");
+        assert_eq!(written.last().unwrap()["params"]["threadId"], "native");
+        assert!(!written.iter().any(|e| e["method"] == "turn/start"));
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events[0]["type"], "codex_limits");
+        assert_eq!(events[1]["type"], "codex_plan");
+        assert_eq!(events[2]["type"], "codex_usage");
+        assert_eq!(events[3]["subtype"], "compact_boundary");
+        assert_eq!(events[4]["subtype"], "success");
+        assert_eq!(
+            bridge.db.merge("studio", None, "project").unwrap()["events"][0]["type"],
+            "codex_usage"
         );
     }
 
@@ -207,6 +332,8 @@ impl Codex {
             pending: HashMap::new(),
             approvals: HashMap::new(),
             last_text: String::new(),
+            compacting: false,
+            usage: None,
             started: 0,
         })
     }
@@ -218,6 +345,10 @@ impl Codex {
         uuid: Option<String>,
     ) -> Result<()> {
         let uuid = uuid.ok_or("缺少消息 ID")?;
+        let compact = content.len() == 1 && content[0]["type"] == "codex_compact";
+        if self.compacting || (compact && (self.turn.is_some() || self.thread.is_none())) {
+            return Err("请在已有且空闲的 Codex 线程中压缩上下文".into());
+        }
         let key = if self.turn.is_some() {
             format!("steer-{uuid}")
         } else {
@@ -229,14 +360,26 @@ impl Codex {
         let message = json!({"type":"user","uuid":uuid,"timestamp":now(),"message":{"role":"user","content":content}});
         let request = if !self.ready {
             json!({"method":"initialize","id":"init","params":{"clientInfo":{"name":"claude_code_studio","title":"Claude Code Studio","version":env!("CARGO_PKG_VERSION")}}})
+        } else if compact {
+            self.compact_request()
         } else if let Some(turn) = &self.turn {
             json!({"method":"turn/steer","id":key,"params":{"threadId":self.thread,"expectedTurnId":turn,"input":input(&content,None)?}})
         } else {
             self.turn_request(&content)?
         };
         h.write_json(&request)?;
-        self.pending.insert(key, message);
+        if compact {
+            self.compacting = true;
+            self.started = now();
+            self.last_text.clear();
+        } else {
+            self.pending.insert(key, message);
+        }
         Ok(())
+    }
+
+    fn compact_request(&self) -> Value {
+        json!({"method":"thread/compact/start","id":"compact","params":{"threadId":self.thread}})
     }
 
     fn turn_request(&self, content: &[Value]) -> Result<Value> {
@@ -323,6 +466,9 @@ impl Codex {
                     );
                     self.model = res["model"].as_str().unwrap_or("Codex").into();
                     self.ready = true;
+                    if self.compacting {
+                        return h.write_json(&self.compact_request());
+                    }
                     let content = self.pending["turn"]["message"]["content"]
                         .as_array()
                         .ok_or("消息为空")?;
@@ -372,6 +518,13 @@ impl Codex {
             return Ok(());
         }
         match method {
+            "turn/started" if self.compacting => {
+                self.turn = p["turn"]["id"].as_str().map(str::to_owned);
+            }
+            "turn/plan/updated" => emit(json!({"type":"codex_plan","plan":p["plan"]})),
+            "account/rateLimits/updated" => {
+                emit(json!({"type":"codex_limits","limits":p["rateLimits"]}))
+            }
             "item/started" | "item/completed" => {
                 let item = &p["item"];
                 let done = method == "item/completed";
@@ -392,11 +545,28 @@ impl Codex {
                         self.last_text = item["text"].as_str().unwrap_or("").into();
                         json!({"type":"text","text":self.last_text})
                     }
-                    "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+                    "contextCompaction" if done => {
+                        emit(json!({"type":"system","subtype":"compact_boundary"}));
+                        return Ok(());
+                    }
+                    "plan" if done => json!({"type":"text","text":item["text"]}),
+                    "imageGeneration" if done => {
+                        let Some(text) = generated_image(item) else {
+                            return Ok(());
+                        };
+                        json!({"type":"text","text":text})
+                    }
+                    "commandExecution"
+                    | "fileChange"
+                    | "mcpToolCall"
+                    | "webSearch"
+                    | "collabAgentToolCall"
+                    | "imageView" => {
+                        let mcp;
                         let (name, input, output) = match kind {
                             "commandExecution" => (
                                 "Bash",
-                                json!({"command":item["command"]}),
+                                json!({"command":item["command"],"cwd":item["cwd"],"actions":item["commandActions"]}),
                                 item["aggregatedOutput"].clone(),
                             ),
                             "fileChange" => (
@@ -404,10 +574,30 @@ impl Codex {
                                 json!({"changes":item["changes"]}),
                                 item["status"].clone(),
                             ),
-                            "mcpToolCall" => (
-                                "MCP",
-                                json!({"server":item["server"],"tool":item["tool"],"arguments":item["arguments"]}),
-                                item["result"].clone(),
+                            "mcpToolCall" => {
+                                mcp = format!(
+                                    "mcp__{}__{}",
+                                    item["server"].as_str().unwrap_or("server"),
+                                    item["tool"].as_str().unwrap_or("tool")
+                                );
+                                (
+                                    mcp.as_str(),
+                                    item["arguments"].clone(),
+                                    item.get("error")
+                                        .filter(|v| !v.is_null())
+                                        .unwrap_or(&item["result"])
+                                        .clone(),
+                                )
+                            }
+                            "collabAgentToolCall" => (
+                                "Agent",
+                                json!({"subagent_type":item["tool"],"description":item["prompt"],"model":item["model"]}),
+                                item["agentsStates"].clone(),
+                            ),
+                            "imageView" => (
+                                "Read",
+                                json!({"file_path":item["path"]}),
+                                json!("已查看图片"),
                             ),
                             _ => (
                                 "WebSearch",
@@ -416,12 +606,12 @@ impl Codex {
                             ),
                         };
                         if done {
-                            let failed =
-                                matches!(item["status"].as_str(), Some("declined" | "failed"));
-                            let content = output
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| output.to_string());
+                            let failed = matches!(
+                                item["status"].as_str(),
+                                Some("declined" | "failed" | "interrupted")
+                            ) || item["exitCode"].as_i64().is_some_and(|n| n != 0)
+                                || !item["error"].is_null();
+                            let content = tool_content(&output);
                             result = Some(
                                 json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":failed}]}}),
                             );
@@ -451,14 +641,20 @@ impl Codex {
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":p["delta"]}}),
             )),
             "thread/tokenUsage/updated" => {
-                emit(json!({"type":"codex_usage","id":p["turnId"],"usage":p["tokenUsage"]}))
+                let usage = json!({"type":"codex_usage","provider":"codex","timestamp":now(),"id":p["turnId"],"usage":p["tokenUsage"]});
+                self.usage = Some(usage.clone());
+                emit(usage)
             }
             "turn/completed" => {
                 let turn = &p["turn"];
-                if turn["id"].as_str() != self.turn.as_deref() {
+                if turn["id"].as_str() != self.turn.as_deref() && !self.compacting {
                     return Ok(());
                 }
                 self.turn = None;
+                self.compacting = false;
+                if let Some(usage) = self.usage.take() {
+                    self.db.append(&self.id, &usage)?;
+                }
                 self.approvals.clear();
                 let ok = turn["status"] == "completed";
                 let text = if ok {

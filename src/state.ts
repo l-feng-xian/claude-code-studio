@@ -49,6 +49,7 @@ export function defaultSessionManager(): SessionManagerState {
     unreadIds: [],
     groupsByScope: {},
     sessionProjects: {},
+    sessionProviders: {},
   };
 }
 
@@ -353,6 +354,7 @@ export function buildPersisted(): PersistedState {
       titles: { ...state.sessionManager.titles },
       vscodeTitles: { ...state.sessionManager.vscodeTitles },
       sessionProjects: { ...(state.sessionManager.sessionProjects || {}) },
+      sessionProviders: { ...state.sessionManager.sessionProviders },
       groupsByScope: Object.fromEntries(
         Object.entries(state.sessionManager.groupsByScope).map(([k, groups]) => [
           k,
@@ -417,6 +419,8 @@ function releaseDraft(id: string, conversationId?: string): void {
     for (const group of manager.groupsByScope[smScopeKey(path)] || []) replace(group.sessionIds);
   }
   if (conversationId && manager.titles[id]) manager.titles[conversationId] = manager.titles[id];
+  if (conversationId && manager.sessionProviders[id]) manager.sessionProviders[conversationId] = manager.sessionProviders[id];
+  delete manager.sessionProviders[id];
   delete manager.titles[id];
   delete manager.sessionProjects[id];
 }

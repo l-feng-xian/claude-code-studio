@@ -174,6 +174,7 @@ export interface SessionManagerState {
   groupsByScope: Record<string, SessionGroup[]>;
   /** Project path for each managed session (sessionId -> project path), used to keep imported sessions visible across scope/project switches. */
   sessionProjects: Record<string, string>;
+  sessionProviders: Record<string, Provider>;
 }
 
 export interface VscodeWorkspaceImport {
@@ -197,6 +198,10 @@ export interface VscodeImportResult {
 
 export interface ScannedSession {
   id: string;
+  source: "claude" | "codex" | "mixed" | "studio";
+  threadId?: string | null;
+  nativeCodex?: boolean;
+  codexArchived?: boolean;
   title: string;
   mtime: number;
   size: number;
@@ -389,6 +394,9 @@ export interface HudRateLimits {
 }
 
 export interface HudState {
+  codexTotal?: TokenUsage;
+  codexBeforeTurn?: TokenUsage;
+  codexLimits?: HudRateLimits;
   tools: HudTool[];
   agents: HudAgent[];
   skills: string[];
@@ -448,7 +456,7 @@ export interface LiveState {
 export interface SessionRuntime {
   provider?: Provider;
   hasClaude?: boolean;
-  historyError?: boolean;
+  historyError?: string;
   /** Retained until the CLI confirms the new turn, including async startup failures. */
   pendingLaunch?: { uuid: string; text: string; attachments: Attachment[]; contextFiles: string[] };
   tabId: string;

@@ -2,6 +2,8 @@ import { api, type SessionEvent } from "./backend";
 import { computeLineDiff } from "./diff";
 import {
   hudAssistantUsage,
+  hudCodexLimits,
+  hudCodexUsage,
   hudCompact,
   hudFinishAfterHistory,
   hudTaskNotice,
@@ -117,6 +119,7 @@ function trimRuntimeSteps(rt: SessionRuntime): void {
 }
 
 function requestRender(rt: SessionRuntime, forceBottom = false): void {
+  if (rt.historyLoading && rt.steps.length) return;
   trimRuntimeSteps(rt);
   emit("session-render", { tabId: rt.tabId, forceBottom });
 }
@@ -426,6 +429,26 @@ function backgroundTaskIdFromText(text: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
+function trackCodexTask(rt: SessionRuntime, tool: ToolBlock, endedAt?: number): void {
+  if (rt.provider !== "codex" || !["Agent", "Bash"].includes(tool.name)) return;
+  const agent = tool.name === "Agent";
+  const id = tool.id;
+  const task = {
+    id, toolUseId: id, startAt: tool.startedAt || Date.now(), endAt: endedAt,
+    kind: agent ? "agent" : "bash",
+    label: String(tool.input?.command || tool.input?.description || tool.input?.subagent_type || tool.name).slice(0, 120),
+    detail: agent ? "Codex 子代理操作" : "Codex 命令",
+    status: endedAt === undefined ? "running" : tool.isError ? "failed" : "done",
+  } as const;
+  rt.backgroundTasks.set(id, task);
+  if (rt.backgroundTasks.size > 100) {
+    for (const [key, item] of rt.backgroundTasks) {
+      if (item.status !== "running") { rt.backgroundTasks.delete(key); break; }
+    }
+  }
+  if (!rt.historyLoading) emit("session-tasks", { tabId: rt.tabId });
+}
+
 function noteBackgroundTool(rt: SessionRuntime, tool: ToolBlock, msg: any, resultText: string): void {
   const input = tool.input || {};
   const raw = msg?.tool_use_result;
@@ -572,7 +595,8 @@ function attachToolResult(rt: SessionRuntime, msg: any, block: any, fromHistory 
   if (!tool.result && images.length) tool.result = "";
   finalizeToolDisplay(tool);
   hudToolResult(rt, tool, msg, ts(msg.timestamp));
-  noteBackgroundTool(rt, tool, msg, text);
+  if (rt.provider === "codex") trackCodexTask(rt, tool, ts(msg.timestamp));
+  else if (!fromHistory) noteBackgroundTool(rt, tool, msg, text);
   if (!isError && tool.name === "Codex 文件修改" && !rt.countedTools.has(id) && Array.isArray(tool.input?.changes)) {
     rt.countedTools.add(id);
     const tab = state.sessionTabs.get(rt.tabId);
@@ -582,8 +606,11 @@ function attachToolResult(rt: SessionRuntime, msg: any, block: any, fromHistory 
       if (!change?.path) continue;
       const path = base ? resolveAgainst(base, change.path) : change.path;
       const lines = String(change.diff || "").split("\n");
-      const added = lines.filter(l => l.startsWith("+") && !l.startsWith("+++ ")).length;
-      const removed = lines.filter(l => l.startsWith("-") && !l.startsWith("--- ")).length;
+      const kind = change.kind?.type || change.kind;
+      const raw = lines.at(-1) === "" ? lines.length - 1 : lines.length;
+      const patch = lines.some(l => l.startsWith("@@ "));
+      const added = kind === "add" && !patch ? raw : lines.filter(l => l.startsWith("+") && !l.startsWith("+++ ")).length;
+      const removed = kind === "delete" && !patch ? raw : lines.filter(l => l.startsWith("-") && !l.startsWith("--- ")).length;
       recordChange(rt, path, added, removed);
       paths.push(path);
     }
@@ -813,7 +840,9 @@ function handleAssistantComplete(rt: SessionRuntime, msg: any, fromHistory: bool
         countToolStats(rt, tool);
         hudToolStart(rt, id, tool.name, tool.startedAt);
       }
-      hudToolInput(rt, existing ?? rt.toolById.get(id)!, ts(msg.timestamp));
+      const activeTool = existing ?? rt.toolById.get(id)!;
+      hudToolInput(rt, activeTool, ts(msg.timestamp));
+      if (!fromHistory) trackCodexTask(rt, activeTool);
       structural = true;
     }
   }
@@ -830,7 +859,7 @@ function handleAssistantComplete(rt: SessionRuntime, msg: any, fromHistory: bool
 function isSyntheticPrompt(text: string): boolean {
   const t = text.trim();
   if (!t) return true;
-  if (t.startsWith("<") || t.startsWith("Caveat:")) return true;
+  if (/^<(?:ccs-history|system-reminder|command-name|command-message|command-args|local-command-|task-notification|environment_context|turn_aborted|ide_opened_file|ide_selection)/.test(t) || t.startsWith("Caveat:")) return true;
   if (t.startsWith("[Request interrupted")) return true;
   return false;
 }
@@ -1032,6 +1061,10 @@ function lastStepModel(rt: SessionRuntime): string | undefined {
 }
 
 function handleResult(rt: SessionRuntime, tab: SessionTab, msg: any): void {
+  if (rt.provider === "codex") {
+    rt.compactRequested = false;
+    failRunningBackgroundTasks(rt);
+  }
   const success = msg.subtype === "success" && !msg.is_error;
   if (!success) restoreLaunch(rt, tab);
   else rt.pendingLaunch = undefined;
@@ -1497,23 +1530,21 @@ export function applyCliMessage(rt: SessionRuntime, tab: SessionTab, msg: any, f
   if (!msg || typeof msg !== "object") return;
   switch (msg.type) {
     case "codex_usage": {
-      const usage = msg.usage;
-      if (usage?.modelContextWindow > 0) {
-        rt.usage.contextWindow = usage.modelContextWindow;
-        rt.contextWindowReported = true;
-      }
-      if (usage?.last) {
-        const last = usage.last;
-        hudAssistantUsage(rt, { message: { id: msg.id, usage: {
-          input_tokens: Math.max(0, last.inputTokens - last.cachedInputTokens),
-          cache_read_input_tokens: last.cachedInputTokens,
-          output_tokens: last.outputTokens,
-        } } }, Date.now());
-        rt.usage.contextUsed = Number(last.totalTokens || 0);
-      }
+      hudCodexUsage(rt, msg.usage, fromHistory);
       emitMeta();
       break;
     }
+    case "codex_limits":
+      hudCodexLimits(rt, msg.limits);
+      break;
+    case "codex_plan":
+      if (Array.isArray(msg.plan)) {
+        rt.hud.todos = msg.plan.filter((s: any) => typeof s?.step === "string").map((s: any) => ({
+          content: s.step, status: s.status === "completed" ? "completed" : s.status === "inProgress" ? "in_progress" : "pending",
+        }));
+        emit("session-hud", { tabId: tab.id });
+      }
+      break;
     case "system":
       if (msg.subtype === "init") handleInit(rt, tab, msg);
       else if (msg.subtype === "status") {
@@ -1717,9 +1748,11 @@ export async function loadHistory(tab: SessionTab): Promise<void> {
   if (rt.historyLoaded || rt.historyLoading || !tab.conversationId) return;
   const project = projectById(tab.projectId);
   if (!project) {
-    rt.historyLoaded = true;
+    rt.historyError = "无法加载历史记录，关联项目不存在";
+    requestRender(rt);
     return;
   }
+  rt.historyError = undefined;
   rt.historyLoading = true;
   restoreContextWindow(tab, rt);
   requestRender(rt);
@@ -1730,21 +1763,29 @@ export async function loadHistory(tab: SessionTab): Promise<void> {
     rt.hasClaude = res.hasClaude ?? true;
     if (res.cwd && res.cwd !== project.path) tab.cwd = res.cwd;
     for (const ev of res.events) {
+      if (!ev || typeof ev !== "object") continue;
       rt.provider = ev.provider === "codex" ? "codex" : "claude";
       const before = rt.steps.length;
-      applyCliMessage(rt, tab, ev, true);
+      try {
+        applyCliMessage(rt, tab, ev, true);
+      } catch (err) {
+        console.warn("跳过无法解析的历史消息", err);
+        continue;
+      }
       if (ev.provider === "snapshot" && rt.steps.length > before) rt.steps[before].provider = "snapshot";
+    }
+    if (!rt.steps.some(s => s.blocks.length)) {
+      throw new Error("当前记录中没有可显示的消息，请稍后重试");
     }
     rt.historyTruncated = !!res.truncated;
   } catch (err) {
     if (peekRuntime(tab.id) !== rt) return;
-    rt.historyError = true;
     console.warn("加载历史会话失败", err);
     const msg = err instanceof Error ? err.message : String(err);
-    addNotice(rt, `无法读取历史记录：${msg}（请重新打开会话后重试）`, "error");
+    rt.historyError = `无法读取历史记录：${msg}`;
   } finally {
     rt.historyLoading = false;
-    rt.historyLoaded = true;
+    rt.historyLoaded = !rt.historyError;
     if (peekRuntime(tab.id) === rt) {
       requestRender(rt);
       emitMeta();
@@ -1863,7 +1904,9 @@ function composePrompt(tab: SessionTab, text: string, attachments: Attachment[],
     } else if (a.kind === "pdf") {
       content.push({
         type: "document",
-        source: { type: "base64", media_type: "application/pdf", data: a.data },
+        source: currentProvider(getRuntime(tab.id)) === "codex"
+          ? { type: "file", media_type: "application/pdf", path: a.path, size: a.size }
+          : { type: "base64", media_type: "application/pdf", data: a.data },
         title: a.name,
       });
     } else {
@@ -1887,20 +1930,33 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     if (rt.historyLoading) { toast("历史记录正在载入"); return false; }
     await loadHistory(tab);
   }
-  if (rt.historyError) { toast("无法读取历史，请重新打开会话后重试", "error"); return false; }
+  if (rt.historyError || peekRuntime(tab.id) !== rt) { toast("请重新加载历史记录后再发送", "error"); return false; }
   const provider = currentProvider(rt);
   if (state.updatingCli === provider) {
     toast(providerLabel(provider) + " 正在更新，请稍后再发送");
     return false;
   }
   const codex = provider === "codex";
-  if (codex && attachments.some(a => a.kind === "pdf")) {
-    toast("Codex 支持文本和图片附件，请移除 PDF 或切换到 Claude Code", "error");
+  if (codex && attachments.some(a => a.kind === "pdf" && !a.path)) {
+    toast("Codex 需要 PDF 本地路径，请通过添加附件选择文件", "error");
+    return false;
+  }
+  const compact = codex && text === "/compact";
+  if (compact && (rt.running || !tab.conversationId || rt.provider !== "codex" || attachments.length || contextFiles.length)) {
+    toast("请在已有 Codex 对话中单独执行压缩，等待任务结束后再试");
+    return false;
+  }
+  if (codex && rt.running && rt.compactRequested) {
+    toast("正在压缩上下文，请稍后再发送");
     return false;
   }
   const composed = composePrompt(tab, text, attachments, contextFiles);
   if (!composed) return false;
   const { sendText, content } = composed;
+  if (compact) {
+    content.splice(0, content.length, { type: "codex_compact" });
+    rt.compactRequested = true;
+  }
   // /compact typed or clicked by the user: the next compact_boundary is a manual one.
   if (!codex && /^\/compact(?:\s|$)/.test(sendText.trim())) rt.compactRequested = true;
 
@@ -1921,6 +1977,8 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     rt.effectiveModel = "";
     rt.contextWindowReported = false;
     rt.usage.contextWindow = rt.usage.contextUsed = 0;
+    rt.hud.todos = [];
+    rt.hud.taskIndex.clear();
     rt.stderrTail = [];
   }
   rt.provider = provider;
@@ -1950,7 +2008,7 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
   // From this point on the runtime holds the complete live state; switching tabs
   // must never re-read the transcript from disk (that would duplicate steps).
   rt.historyLoaded = true;
-  rt.statusText = undefined;
+  rt.statusText = compact ? "正在压缩上下文…" : undefined;
   restoreContextWindow(tab, rt);
   emitRunning(rt);
   emit("session-draft", { tabId: tab.id });
@@ -1998,6 +2056,8 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     rt.running = false;
+    rt.compactRequested = false;
+    hudTurnEnd(rt, null, false);
     rt.processAlive = false;
     rt.sendReady = false;
     rt.error = msg;
@@ -2203,7 +2263,7 @@ function updateCodex(tab: SessionTab, patch: Partial<Pick<SessionTab, "codexMode
 }
 
 export function changeMode(tab: SessionTab, mode: PermissionMode): void {
-  if (currentProvider(peekRuntime(tab.id)) === "codex")
+  if (currentProvider(getRuntime(tab.id)) === "codex")
     return updateCodex(tab, { codexMode: mode === "plan" ? "plan" : "default" });
   const prev = tab.mode;
   if (prev === mode) {
@@ -2242,7 +2302,7 @@ export function changeMode(tab: SessionTab, mode: PermissionMode): void {
 }
 
 export function changeModel(tab: SessionTab, model: string): void {
-  if (currentProvider(peekRuntime(tab.id)) === "codex") return updateCodex(tab, { codexModel: model });
+  if (currentProvider(getRuntime(tab.id)) === "codex") return updateCodex(tab, { codexModel: model });
   tab.model = model;
   tab.updatedAt = Date.now();
   scheduleSave();
@@ -2251,7 +2311,7 @@ export function changeModel(tab: SessionTab, model: string): void {
 }
 
 export function changeEffort(tab: SessionTab, effort: SessionTab["effort"]): void {
-  if (currentProvider(peekRuntime(tab.id)) === "codex") return updateCodex(tab, { codexEffort: effort });
+  if (currentProvider(getRuntime(tab.id)) === "codex") return updateCodex(tab, { codexEffort: effort });
   tab.effort = effort;
   tab.updatedAt = Date.now();
   scheduleSave();

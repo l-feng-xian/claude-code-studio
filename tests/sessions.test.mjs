@@ -2,6 +2,41 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 
+test("selective Codex import registers the project only after native history is saved", async t => {
+  const vite = await createServer({
+    configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  globalThis.localStorage = { getItem: () => null };
+  globalThis.window = { setTimeout: () => 1, clearTimeout() {} };
+  const load = name => vite.ssrLoadModule("/src/" + name + ".ts");
+  const { api } = await load("backend");
+  const { state } = await load("state");
+  const { applyScannedImport, buildViewModel } = await load("sessions");
+  state.sessionManager.managedSessionIds = ["existing"];
+  const selected = [
+    { id: "external", projectPath: "/project", title: "Native", mtime: 4, nativeCodex: true },
+    { id: "archive", projectPath: "/project", title: "Archive", mtime: 3, nativeCodex: true, codexArchived: true },
+    { id: "mixed", projectPath: "/project", title: "Studio", mtime: 2, source: "mixed" },
+  ];
+  const result = { sessions: [...selected, { id: "skip", nativeCodex: true }], scannedAt: 5, vscode: {} };
+  api.importCodexSessions = async () => { throw new Error("missing rollout"); };
+  await assert.rejects(applyScannedImport(selected, result), /missing rollout/);
+  assert.deepEqual(state.sessionManager.managedSessionIds, ["existing"]);
+  assert.equal(state.projects.length, 0);
+  let imported, listed;
+  api.importCodexSessions = async rows => { imported = rows; };
+  api.listSessions = async (_, ids) => { listed = ids; return selected; };
+  await applyScannedImport(selected, result);
+  assert.deepEqual(imported, { external: "/project", archive: "/project" });
+  assert.deepEqual(listed, ["existing", "external", "archive", "mixed"]);
+  assert.equal(state.sessionScopePath, state.projects[0].path);
+  assert.deepEqual(buildViewModel().items.map(s => [s.id, s.archived]), [
+    ["external", false], ["archive", true], ["mixed", false],
+  ]);
+});
+
 test("eviction preserves busy work and ignores history that finishes after eviction", async t => {
   const vite = await createServer({
     configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },

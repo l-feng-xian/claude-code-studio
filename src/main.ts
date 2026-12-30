@@ -392,6 +392,7 @@ function applyPersisted(p: PersistedState): void {
   state.sessionManager.vscodeTitles = { ...(p.sessionManager?.vscodeTitles || {}) };
   state.sessionManager.groupsByScope = { ...(p.sessionManager?.groupsByScope || {}) };
   state.sessionManager.sessionProjects = { ...(p.sessionManager?.sessionProjects || {}) };
+  state.sessionManager.sessionProviders = { ...(p.sessionManager?.sessionProviders || {}) };
   state.theme = p.theme === "light" ? "light" : "dark";
   state.activeProjectId = p.activeProjectId || null;
   state.sessionTabs.clear();

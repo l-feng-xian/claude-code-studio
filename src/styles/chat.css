@@ -358,13 +358,12 @@ body[data-theme="light"] #session-view[data-mode="bypassPermissions"] {
   object-fit: contain;
 }
 
-/* Images in a reply show as thumbnails; a click opens the file preview (local images)
-   or the large view (images from the web). Previewed documents keep full-width images. */
+/* Session thumbnails open the lightbox. File links still open the preview tab. */
 #session-view .md-body img.md-img {
   display: inline-block;
   width: auto;
   height: auto;
-  max-width: 220px;
+  max-width: min(220px, 100%);
   max-height: 140px;
   margin: 6px 8px 6px 0;
   border-radius: 9px;
@@ -372,6 +371,7 @@ body[data-theme="light"] #session-view[data-mode="bypassPermissions"] {
   cursor: zoom-in;
   transition: border-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
 }
+#session-view .md-body img.md-linked-image { display: block; }
 #session-view .md-body img.md-img:not(.md-img-broken):hover {
   border-color: var(--accent-border);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);

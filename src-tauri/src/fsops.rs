@@ -39,7 +39,7 @@ fn is_ignored_dir(name: &str) -> bool {
     IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
 }
 
-fn now_ms(t: SystemTime) -> i64 {
+pub(crate) fn now_ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
@@ -556,7 +556,7 @@ struct SummaryAcc {
     message_count: u32,
 }
 
-fn clean_title_text(s: &str, max_chars: usize) -> String {
+pub(crate) fn clean_title_text(s: &str, max_chars: usize) -> String {
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&collapsed, max_chars)
 }
@@ -750,7 +750,8 @@ fn summarize_session_file(path: &Path) -> Value {
 }
 
 #[tauri::command]
-pub fn list_sessions(app: AppHandle, project_path: String) -> Value {
+pub fn list_sessions(app: AppHandle, project_path: String, managed_ids: Option<Vec<String>>) -> Value {
+    let managed = managed_ids.map(|ids| ids.into_iter().collect::<HashSet<_>>());
     let mut sessions: Vec<Value> = Vec::new();
     for dir in project_session_dirs(&project_path) {
         let rd = match fs::read_dir(&dir) {
@@ -760,6 +761,9 @@ pub fn list_sessions(app: AppHandle, project_path: String) -> Value {
         for item in rd.flatten() {
             let path = item.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if managed.as_ref().is_some_and(|ids| !ids.contains(&stem_name(&path))) {
                 continue;
             }
             let summary = summarize_session_file(&path);
@@ -777,7 +781,11 @@ pub fn list_sessions(app: AppHandle, project_path: String) -> Value {
             .unwrap_or(0)
             .cmp(&a.get("mtime").and_then(Value::as_i64).unwrap_or(0))
     });
-    sessions.truncate(120);
+    if let Some(ids) = managed {
+        sessions.retain(|s| s["id"].as_str().is_some_and(|id| ids.contains(id)));
+    } else {
+        sessions.truncate(120);
+    }
     Value::Array(sessions)
 }
 
@@ -847,6 +855,9 @@ pub(crate) fn trim_transcript_event(v: &Value) -> Option<Value> {
         "assistant" => {
             let msg = v.get("message")?;
             let mut blocks: Vec<Value> = Vec::new();
+            if let Some(text) = msg["content"].as_str().filter(|s| !s.is_empty()) {
+                blocks.push(json!({"type":"text","text":cap_str(text,48_000)}));
+            }
             if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                 for b in arr {
                     match b.get("type").and_then(Value::as_str) {
@@ -915,7 +926,7 @@ pub(crate) fn trim_transcript_event(v: &Value) -> Option<Value> {
                     if has_tool_result {
                         return None;
                     }
-                    if s.starts_with('<') || s.starts_with("Caveat:") || s.starts_with("[Request interrupted") {
+                    if s.starts_with("<ccs-history>") || s.starts_with("Caveat:") || s.starts_with("[Request interrupted") {
                         return None;
                     }
                     vec![json!({ "type": "text", "text": cap_str(s, 32_000) })]
@@ -954,7 +965,7 @@ pub(crate) fn trim_transcript_event(v: &Value) -> Option<Value> {
                                     .map(|d| d.len())
                                     .unwrap_or(0);
                                 let is_text = stype == "text" && media == "text/plain";
-                                let is_pdf = stype == "base64" && media == "application/pdf";
+                                let is_pdf = matches!(stype, "base64" | "file") && media == "application/pdf";
                                 if is_text || is_pdf {
                                     let title = b
                                         .get("title")
@@ -968,7 +979,9 @@ pub(crate) fn trim_transcript_event(v: &Value) -> Option<Value> {
                                         "type": "document",
                                         "title": title,
                                         "media_type": media,
-                                        "size": if is_text { data_len } else { (data_len / 4) * 3 }
+                                        "size": if is_text { data_len } else if stype == "file" {
+                                            b["source"]["size"].as_u64().unwrap_or_default() as usize
+                                        } else { (data_len / 4) * 3 }
                                     }));
                                 }
                             }
@@ -996,7 +1009,13 @@ pub(crate) fn trim_transcript_event(v: &Value) -> Option<Value> {
 }
 
 #[tauri::command]
-pub fn load_session(app: AppHandle, project_path: String, session_id: String) -> Result<Value, String> {
+pub async fn load_session(app: AppHandle, project_path: String, session_id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        load_history(&crate::history::History::open(&app)?, &project_path, &session_id)
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn load_history(db: &crate::history::History, project_path: &str, session_id: &str) -> Result<Value, String> {
     if session_id.is_empty()
         || session_id.len() > 80
         || !session_id
@@ -1005,15 +1024,36 @@ pub fn load_session(app: AppHandle, project_path: String, session_id: String) ->
     {
         return Err("无效的会话 ID".to_string());
     }
-    let db = crate::history::History::open(&app)?;
-    if let Some((cwd, _)) = db.metadata(&session_id, &project_path)? {
-        let native = find_session_file(&cwd, &session_id)
-            .map(|path| read_transcript(path, &session_id)).transpose()?;
-        return db.merge(&session_id, native, &cwd);
+    if let Some((cwd, _)) = db.metadata(session_id, project_path)? {
+        let native = find_session_file(&cwd, session_id)
+            .map(|path| read_transcript(path, session_id)).transpose()?;
+        return db.merge(session_id, native, &cwd);
     }
-    let path = find_session_file(&project_path, &session_id)
+    let path = find_session_file(project_path, session_id)
         .ok_or_else(|| "找不到该会话的本地记录（可能已被清理）".to_string())?;
-    read_transcript(path, &session_id)
+    read_transcript(path, session_id)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "check local Studio tabs without printing private data"]
+fn saved_tab_history() {
+    let dir = PathBuf::from(env::var_os("APPDATA").unwrap()).join("com.claudecodestudio.app");
+    let state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+    let conn = Connection::open_with_flags(dir.join("conversations.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let db = crate::history::History::init(conn).unwrap();
+    for t in state["sessionTabs"].as_array().unwrap() {
+        let Some(id) = t["conversationId"].as_str().or(t["claudeSessionId"].as_str()) else { continue };
+        let p = state["projects"].as_array().unwrap().iter().find(|p|p["id"]==t["projectId"]).unwrap();
+        let cwd = t["cwd"].as_str().unwrap_or(p["path"].as_str().unwrap());
+        let res = load_history(&db,cwd,id).unwrap();
+        let events = res["events"].as_array().unwrap();
+        println!("{} events, {} bytes, {} user messages, {} assistant messages",events.len(),
+            serde_json::to_vec(&res).unwrap().len(),
+            events.iter().filter(|e| e["type"]=="user" && e["message"]["content"][0]["type"]=="text").count(),
+            events.iter().filter(|e| e["type"]=="assistant").count());
+        assert!(!events.is_empty());
+    }
 }
 
 fn read_transcript(path: PathBuf, session_id: &str) -> Result<Value, String> {
@@ -1049,9 +1089,11 @@ fn read_transcript_data(file: impl Read + Seek, session_id: &str) -> Result<Valu
         if let Some(s) = slice.strip_suffix(b"\r") {
             slice = s;
         }
-        if !(line_has(slice, b"\"type\":\"user\"")
-            || line_has(slice, b"\"type\":\"assistant\"")
-            || line_has(slice, b"\"type\":\"summary\""))
+        // Older clients can insert whitespace around the JSON colon. Match
+        // values cheaply here, then verify the top-level type in pass two.
+        if !(line_has(slice, b"\"user\"")
+            || line_has(slice, b"\"assistant\"")
+            || line_has(slice, b"\"summary\""))
         {
             continue;
         }
@@ -1108,6 +1150,15 @@ fn read_transcript_data(file: impl Read + Seek, session_id: &str) -> Result<Valu
     // Move the parsed event trees directly into the IPC response.
     result["events"] = Value::Array(events.into());
     Ok(result)
+}
+
+#[test]
+fn transcript_accepts_legacy_string_messages_and_json_spacing() {
+    let data = br#"{"type" : "user", "message": {"content":"<div>test</div>"}}
+{"type": "assistant","message": {"content": "hello"}}"#;
+    let history = read_transcript_data(std::io::Cursor::new(data), "old").unwrap();
+    assert_eq!(history["events"][0]["message"]["content"][0]["text"],"<div>test</div>");
+    assert_eq!(history["events"][1]["message"]["content"][0]["text"],"hello");
 }
 
 #[test]
@@ -1463,7 +1514,7 @@ fn clean_fs_path(p: &Path) -> String {
     s
 }
 
-fn canonical_dir_clean(p: &Path) -> Option<String> {
+pub(crate) fn canonical_dir_clean(p: &Path) -> Option<String> {
     match fs::canonicalize(p) {
         Ok(c) if c.is_dir() => Some(clean_fs_path(&c)),
         _ => None,
@@ -1974,11 +2025,16 @@ pub fn import_vscode_sessions() -> Value {
 }
 
 /* ------------------------------------------------------------------ */
-/* Scan every local Claude Code session for selective import           */
+/* Scan local sessions for selective import                            */
 /* ------------------------------------------------------------------ */
 
 #[tauri::command]
-pub fn scan_claude_sessions(app: AppHandle) -> Value {
+pub async fn scan_local_sessions(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_local(&app))
+        .await.map_err(|e| e.to_string())
+}
+
+fn scan_local(app: &AppHandle) -> Value {
     // VS Code metadata (archived / open / unread / groups / tab titles) comes along
     // so that importing a scanned session can carry those hints over as well.
     let vscode = import_vscode_sessions();
@@ -2072,6 +2128,7 @@ pub fn scan_claude_sessions(app: AppHandle) -> Value {
                 };
                 sessions.push(json!({
                     "id": id,
+                    "source": "claude",
                     "title": summary.get("title").cloned().unwrap_or(json!("新会话")),
                     "mtime": summary.get("mtime").cloned().unwrap_or(json!(0)),
                     "size": summary.get("size").cloned().unwrap_or(json!(0)),
@@ -2084,11 +2141,12 @@ pub fn scan_claude_sessions(app: AppHandle) -> Value {
         }
     }
 
-    if let Ok(db) = crate::history::History::open(&app) {
+    if let Ok(db) = crate::history::History::open(app) {
         let before = sessions.len();
         let _ = db.list(None, &mut sessions);
         total_files += sessions.len() - before;
     }
+    total_files += crate::codex_sessions::scan(&mut sessions);
     sessions.sort_by_key(|s| std::cmp::Reverse(s["mtime"].as_i64()));
     // Keep payload bounded for very large histories on disk.
     if sessions.len() > 4000 {
@@ -2524,6 +2582,7 @@ pub fn fork_session_transcript(
     target_uuid: Option<String>,
     target_text: Option<String>,
     target_time_ms: Option<i64>,
+    allow_partial: Option<bool>,
 ) -> Result<Value, String> {
     if session_id.is_empty() || session_id.len() > 80 || !session_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_') {
         return Err("无效的会话 ID".to_string());
@@ -2534,9 +2593,9 @@ pub fn fork_session_transcript(
     let mut db = crate::history::History::open(&app)?;
     if let Some((cwd, _)) = db.metadata(&session_id, &project_path)? {
         // A fork must never resume or mutate the source thread.
-        let mut history = load_session(app, project_path.clone(), session_id)?;
-        if history["truncated"] == true {
-            return Err("该混合会话超出历史窗口，无法安全复制全部记录".into());
+        let mut history = load_history(&db, &project_path, &session_id)?;
+        if history["truncated"] == true && allow_partial != Some(true) {
+            return Err("HISTORY_WINDOW_EXCEEDED".into());
         }
         let events = history["events"].as_array_mut().ok_or("无法读取会话")?;
         if let Some(id) = target_uuid {
@@ -2545,6 +2604,7 @@ pub fn fork_session_transcript(
         } else if target_text.is_some() || target_time_ms.is_some() {
             return Err("无法定位要回退的消息".into());
         }
+        events.retain(|e| e["type"] != "codex_usage");
         for event in events.iter_mut() { event["provider"] = json!("snapshot"); }
         db.begin(&new_session_id, &project_path, &cwd, "分叉会话", None, events)?;
         return Ok(json!({"sessionId":new_session_id,"lines":events.len()}));

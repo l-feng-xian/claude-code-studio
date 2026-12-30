@@ -31,7 +31,7 @@ import plaintext from "highlight.js/lib/languages/plaintext";
 import vue from "highlight.js/lib/languages/xml";
 import { api } from "./backend";
 import { resolveFileRef, sessionRefContext } from "./fileref";
-import { basename, isWindowsPath, joinPath, normalizePath } from "./state";
+import { basename, isWindowsPath, joinPath, normalizePath, toast } from "./state";
 import { openLightbox } from "./ui";
 
 const LANGS: Record<string, any> = {
@@ -183,17 +183,24 @@ function mimeOfPath(path: string): string {
   return (m && IMAGE_MIME[m[1].toLowerCase()]) || "image/png";
 }
 
+// Markdown drive letters look like URL schemes to DOMPurify. Convert only
+// local paths to rooted references before sanitizing, leaving URI rules intact.
+function localMarkdownRef(href: string): string {
+  const path = href.replace(/^file:\/\/(?=\/(?!\/))/i, "").replace(/^sandbox:(?=\/(?!\/))/i, "");
+  return /^[a-z]:[\\/]/i.test(path) ? "/" + path.replace(/\\/g, "/") : path;
+}
+
 function resolveMarkdownPath(raw: string, baseDir: string): string | null {
   let href = raw.trim();
   if (!href) return null;
-  if (href.toLowerCase().startsWith("file:///")) href = href.slice(8);
+  href = href.split("#")[0].split("?")[0];
   try {
     href = decodeURIComponent(href);
   } catch {
     /* keep raw */
   }
-  href = href.split("#")[0].split("?")[0];
-  if (!href) return null;
+  href = href.replace(/^\/(?=[a-z]:[\\/])/i, "");
+  if (!href || /^[\\/]{2}/.test(href)) return null;
   if (isWindowsPath(href) || href.startsWith("/")) return normalizePath(href);
   if (!baseDir) return null;
   return joinPath(baseDir, href);
@@ -246,6 +253,13 @@ function decorate(container: HTMLElement, ctx: MarkdownContext): void {
   });
 
   // links
+  const shownImages = new Set<string>();
+  if (mode === "chat") {
+    container.querySelectorAll("img[src]").forEach(img => {
+      const path = resolveMarkdownPath(img.getAttribute("src") || "", baseDir);
+      if (path) shownImages.add(path);
+    });
+  }
   container.querySelectorAll("a[href]").forEach((a) => {
     const href = a.getAttribute("href") || "";
     if (href.startsWith("#")) {
@@ -277,6 +291,16 @@ function decorate(container: HTMLElement, ctx: MarkdownContext): void {
       if (parsed?.line) a.setAttribute("data-open-line", String(parsed.line));
       a.setAttribute("title", `打开预览：${abs}`);
       if (mode === "preview") a.setAttribute("data-new-tab", "1");
+      // Codex often links the generated file with [name](path) instead of ![name](path).
+      if (mode === "chat" && !shownImages.has(abs) && !a.querySelector("img") &&
+          /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i.test(abs)) {
+        shownImages.add(abs);
+        const img = document.createElement("img");
+        img.alt = a.textContent || basename(abs);
+        img.setAttribute("src", href);
+        img.className = "md-linked-image";
+        a.after(img);
+      }
     }
   });
 
@@ -512,7 +536,12 @@ export function renderMarkdown(md: string, ctx: MarkdownContext = {}): HTMLEleme
   }
   let raw = "";
   try {
-    raw = marked.parse(md, { gfm: true, breaks: false, async: false }) as string;
+    raw = marked.parse(md, {
+      gfm: true, breaks: false, async: false,
+      walkTokens(token) {
+        if (token.type === "link" || token.type === "image") token.href = localMarkdownRef(token.href);
+      },
+    }) as string;
   } catch {
     raw = `<p>${escapeHtml(md)}</p>`;
   }
@@ -561,6 +590,15 @@ export function initMarkdownDelegation(): void {
       return;
     }
 
+    const thumbnail = target.closest<HTMLImageElement>("#session-view img.md-img-local");
+    if (thumbnail) {
+      ev.preventDefault();
+      const path = thumbnail.dataset.openPath;
+      // The image may still be visible after the object URL was evicted.
+      if (path) void getImageDataUrl(path).then(url => openLightbox(url, thumbnail.alt))
+        .catch(() => toast("无法预览图片，请检查文件是否仍在原位置", "error"));
+      return;
+    }
     const ext = target.closest("[data-ext-href]") as HTMLElement | null;
     if (ext) {
       ev.preventDefault();

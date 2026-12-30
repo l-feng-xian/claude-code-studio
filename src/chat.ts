@@ -2,6 +2,7 @@ import { api } from "./backend";
 import { compactDiff, computeLineDiff } from "./diff";
 import { fileIcon, ico } from "./icons";
 import { hudTurnTokens } from "./hudtrack";
+import { currentProvider } from "./handoff";
 import { renderMarkdown } from "./markdown";
 import { loadHistory, respondPermission, rewindFiles } from "./session";
 import { activateTab, forkSessionTab, openDiffTab } from "./tabs";
@@ -18,6 +19,7 @@ import {
   on,
   projectById,
   relativePath,
+  resolveAgainst,
   samePath,
   scheduleSave,
   scopeKey,
@@ -223,7 +225,7 @@ export function initChat(): void {
   // bottom across that change instead of counting the browser's scrollTop clamp as "scrolled up".
   if (typeof ResizeObserver !== "undefined") {
     new ResizeObserver(() => {
-      if (stickToBottom) scrollToBottom();
+      if (vlist && transcriptEl.clientHeight) scheduleVirtualRelayout(vlist);
       updateScrollButton();
       updatePinnedPrompt();
     }).observe(transcriptEl);
@@ -358,6 +360,7 @@ function paintHeader(): void {
 /** Counts on the header buttons: running background tasks and bookmarked replies. */
 function updateHeaderCounts(tab: SessionTab, rt: SessionRuntime): void {
   if (tasksCountEl && tasksBtn) {
+    tasksBtn.title = currentProvider(rt) === "codex" ? "查看 Codex 命令与子代理活动" : "查看后台命令与子代理";
     const running = [...rt.backgroundTasks.values()].filter((t) => t.status === "running").length;
     tasksCountEl.textContent = running ? String(running) : "";
     tasksBtn.classList.toggle("has-refs", running > 0);
@@ -441,7 +444,7 @@ function scrollToLatest(): void {
   // Mount/measure the tail rows in two passes so offset/height estimates near the end settle.
   for (let pass = 0; pass < 2; pass++) {
     const tailTop = v.offsets[v.steps.length] || 0;
-    const calc = tailTop + transcriptEl.clientHeight + 1600;
+    const calc = Math.max(0, tailTop - transcriptEl.clientHeight);
     const [start, end] = rangeFor(v, calc);
     mountRange(v, start, end, false, tab, rt);
     const changed = measureMounted(v);
@@ -463,7 +466,7 @@ function scrollToLatest(): void {
     const r = getRuntime(t.id);
     const vv = vlist;
     const tailTop = vv.offsets[vv.steps.length] || 0;
-    const [start, end] = rangeFor(vv, tailTop + transcriptEl.clientHeight + 1600);
+    const [start, end] = rangeFor(vv, Math.max(0, tailTop - transcriptEl.clientHeight));
     mountRange(vv, start, end, false, t, r);
     const changed = measureMounted(vv);
     if (changed) {
@@ -471,6 +474,7 @@ function scrollToLatest(): void {
       positionMounted(vv);
     }
     if (stickToBottom) scrollToBottom();
+    ensureRangeForScroll(vv, t, r);
     updateScrollButton();
   };
   // Let ResizeObserver/relayout triggered by the newly mounted tail rows settle, then pin to bottom again.
@@ -926,7 +930,16 @@ function mountRange(v: VList, start: number, end: number, refreshAll: boolean, t
   for (let i = start; i < end; i++) {
     const key = v.steps[i].key;
     if (v.mounted.has(key)) continue;
-    const row = createVirtualRow(v, i, tab, rt, ctx, v.steps);
+    let row: HTMLElement;
+    try {
+      row = createVirtualRow(v, i, tab, rt, ctx, v.steps);
+    } catch (error) {
+      // A legacy tool payload must never prevent the rest of the viewport from mounting.
+      console.warn("会话消息渲染失败", error);
+      const text = v.steps[i].blocks.map(b => b.type === "text" ? b.text : b.type === "tool_use" ? b.name : "").filter(Boolean);
+      row = el("div", "v-item history-note", text.join("\n") || "这条记录暂时无法显示");
+      row.dataset.stepKey = key;
+    }
     v.windowEl.appendChild(row);
     v.mounted.set(key, row);
     v.resizeObs?.observe(row);
@@ -1010,7 +1023,7 @@ function ensureRangeForScroll(v: VList, tab: SessionTab, rt: SessionRuntime): vo
   if (!v.steps.length) return;
   const requestedTop = transcriptEl.scrollTop;
   const [start, end] = rangeFor(v, requestedTop);
-  if (start === v.rangeStart && end === v.rangeEnd) return;
+  if (start === v.rangeStart && end === v.rangeEnd && v.mounted.size) return;
   // Only anchor to an existing row for incremental scrolls. On a far jump (top/bottom
   // buttons, scrollbar drag, programmatic test) keep the requested position instead.
   const canAnchor = !stickToBottom && hasVisibleMountedRow(v);
@@ -1114,7 +1127,7 @@ function syncVirtualList(
   updateWorkingRow(v, tab, rt);
 
   let calcScroll = transcriptEl.scrollTop;
-  if (wantStick) calcScroll = v.offsets[v.offsets.length - 1] + transcriptEl.clientHeight + 1200;
+  if (wantStick) calcScroll = Math.max(0, v.offsets[visible.length] - transcriptEl.clientHeight);
   else if (targetScrollTop !== null) calcScroll = targetScrollTop;
   const [start, end] = rangeFor(v, calcScroll);
   mountRange(v, start, end, true, tab, rt);
@@ -1147,6 +1160,16 @@ function renderTranscript(forceBottom: boolean, _anchorBottom: number | null): v
   renderCount++;
   const visible = rt.steps.filter(isVisibleStep);
 
+  if (rt.historyError && !rt.running) {
+    teardownVirtualList();
+    const panel = el("div", "history-loading");
+    const retry = el("button", "btn btn-ghost", "重新加载");
+    retry.onclick = () => void loadHistory(tab);
+    panel.append(el("span", "", rt.historyError), retry);
+    transcriptEl.replaceChildren(panel);
+    scrollBottomBtn.hidden = true;
+    return;
+  }
   if (!visible.length && !rt.running) {
     teardownVirtualList();
     const frag = document.createDocumentFragment();
@@ -1533,7 +1556,7 @@ function claudeMdForProject(tab: SessionTab, project?: Project): string | null {
   return found ? found.path : null;
 }
 
-function collectReferences(rt: SessionRuntime, tab: SessionTab, project?: Project): RefGroups {
+export function collectReferences(rt: SessionRuntime, tab: SessionTab, project?: Project): RefGroups {
   const context: RefItem[] = [];
   const agents: RefItem[] = [];
   const skills: RefItem[] = [];
@@ -1541,12 +1564,17 @@ function collectReferences(rt: SessionRuntime, tab: SessionTab, project?: Projec
   const web: RefItem[] = [];
   const fileMap = new Map<string, RefItem>();
   const toolCounts = new Map<string, number>();
-  const claudeMd = rt.provider === "codex" ? null : claudeMdForProject(tab, project);
+  const claudeMd = currentProvider(rt) === "codex" ? null : claudeMdForProject(tab, project);
   if (claudeMd) {
     context.push({ key: "ctx:claude-md", label: "CLAUDE.md", detail: "项目记忆 · 自动加载", stepKey: "", path: claudeMd });
   }
   for (const step of rt.steps) {
     for (const block of step.blocks) {
+      if (step.kind === "user" && (block.type === "document" || block.type === "image")) {
+        const name = block.type === "document" ? block.title : block.name || "图片";
+        context.push({ key: `att:${step.key}:${context.length}`, label: name, detail: "会话附件", stepKey: step.key,
+          path: block.type === "document" ? block.path : undefined });
+      }
       if (block.type !== "tool_use") continue;
       const tool = block as ToolBlock;
       const input = tool.input || {};
@@ -1559,6 +1587,8 @@ function collectReferences(rt: SessionRuntime, tab: SessionTab, project?: Projec
         const name = String(input.skill || input.command || "Skill");
         const detail = String(input.args || "").trim();
         skills.push({ key: `s:${tool.id}`, label: name, detail: detail ? truncateText(detail, 80) : "技能调用", stepKey: step.key });
+      } else if (tool.name === "MCP") {
+        mcp.push({ key: `m:${tool.id}`, label: `${input.server || "MCP"} · ${input.tool || "tool"}`, detail: "MCP 调用", stepKey: step.key });
       } else if (tool.name.startsWith("mcp__")) {
         const parts = tool.name.split("__");
         const server = parts[1] || "mcp";
@@ -1570,11 +1600,23 @@ function collectReferences(rt: SessionRuntime, tab: SessionTab, project?: Projec
           detail = "";
         }
         mcp.push({ key: `m:${tool.id}`, label: `${server} · ${toolName}`, detail, stepKey: step.key });
+      } else if (tool.name === "Codex 文件修改" || (tool.name === "Bash" && Array.isArray(input.actions))) {
+        const changes = tool.name === "Codex 文件修改";
+        const list = changes ? input.changes : input.actions.filter((a: any) => a?.type === "read");
+        if (!Array.isArray(list)) continue;
+        for (const file of list) {
+          if (typeof file?.path !== "string" || !file.path) continue;
+          const path = resolveAgainst(input.cwd || sessionCwd(tab) || project?.path || "", file.path);
+          const key = scopeKey(path);
+          const count = (fileMap.get(key)?.count || 0) + 1;
+          fileMap.set(key, { key: "f:" + key, label: shortPath(path, project) || basename(path),
+            detail: `${changes ? "修改" : "读取"} · 共 ${count} 次`, stepKey: step.key, path, count });
+        }
       } else if (FILE_TOOLS.has(tool.name)) {
         const p = resolveInputPath(input, project);
         if (!p) continue;
         const norm = normalizePath(p);
-        const key = samePath(norm, norm) ? norm.toLowerCase() : norm;
+        const key = scopeKey(norm);
         const prev = fileMap.get(key);
         if (prev) {
           prev.count = (prev.count || 1) + 1;
@@ -1678,18 +1720,8 @@ export function locateFileInActiveSession(absPath: string): "found" | "not-found
   if (!tab) return "no-session";
   const rt = getRuntime(tab.id);
   const project = projectById(tab.projectId);
-  let targetKey: string | null = null;
-  for (const step of rt.steps) {
-    for (const block of step.blocks) {
-      if (block.type === "tool_use") {
-        const tool = block as ToolBlock;
-        if (!FILE_TOOLS.has(tool.name) && tool.name !== "Glob" && tool.name !== "Grep") continue;
-        if (tool.name === "Glob" || tool.name === "Grep") continue;
-        const p = resolveInputPath(tool.input, project);
-        if (p && samePath(p, absPath)) targetKey = step.key;
-      }
-    }
-  }
+  const refs = collectReferences(rt, tab, project);
+  let targetKey = refs.files.find(f => f.path && samePath(f.path, absPath))?.stepKey;
   if (!targetKey) {
     const rel = project ? relativePath(project.path, absPath).replace(/\\/g, "/") : absPath.replace(/\\/g, "/");
     const needle = `@${rel}`;
@@ -1797,7 +1829,7 @@ function openRefsPopover(): void {
     body.appendChild(section);
   };
 
-  addSection("项目上下文", "spark", refs.context.filter((c) => c.path), { openable: true });
+  addSection("项目上下文与附件", "spark", refs.context, { openable: true });
   addSection("子代理 Agent", "branch", refs.agents);
   addSection("技能 Skill", "spark", refs.skills);
   addSection("MCP 工具", "terminal", refs.mcp);
@@ -2943,7 +2975,7 @@ function openTasksPanel(anchor: HTMLElement): void {
   const rt = getRuntime(tab.id);
   const panel = el("div", "tasks-panel");
   const head = el("div", "side-panel-head");
-  head.appendChild(el("span", "side-panel-title", "后台任务"));
+  head.appendChild(el("span", "side-panel-title", currentProvider(rt) === "codex" ? "命令与子代理活动" : "后台任务"));
   const countEl = el("span", "side-panel-count");
   head.appendChild(countEl);
   panel.appendChild(head);
@@ -2951,7 +2983,8 @@ function openTasksPanel(anchor: HTMLElement): void {
   const empty = el(
     "div",
     "side-panel-empty",
-    "没有后台任务。Claude 以后台方式运行的命令（run_in_background）和后台子代理会显示在这里，可以查看状态并跳转到对应的工具卡片。",
+    currentProvider(rt) === "codex" ? "Codex 执行命令或调用子代理时，这里将显示状态和对应的工具卡片。" :
+      "没有后台任务。Claude 以后台方式运行的命令和子代理会显示在这里。",
   );
   panel.append(list, empty);
   // Redraw from the runtime state, so a task finishing while the panel is open shows up at once.
@@ -3030,7 +3063,7 @@ function openChangesPanel(anchor: HTMLElement): void {
   }
   panel.appendChild(head);
   if (!files.length) {
-    panel.appendChild(el("div", "side-panel-empty", "本次会话还没有修改文件。助手通过 Edit / Write / MultiEdit 等工具改动的文件会汇总在这里，点击即可查看改动。"));
+    panel.appendChild(el("div", "side-panel-empty", "本次会话暂无文件改动。这里汇总助手上报的文件编辑，命令行直接写入的文件可能不会显示。"));
   } else {
     const list = el("div", "change-list");
     for (const f of files) {
@@ -3189,7 +3222,9 @@ function openRewindDialog(tab: SessionTab, rt: SessionRuntime, step: Step): void
   // Dry run: what would a code rewind restore?
   let codeAvailable = false;
   const uuid = step.uuid;
-  if (!uuid) {
+  if (step.provider === "codex" || step.provider === "snapshot") {
+    codeDesc.textContent = "这条消息没有 Claude Code 文件检查点，可仅回退对话。";
+  } else if (!uuid) {
     codeDesc.textContent = "这条消息没有代码检查点（只有在本应用里发送并记录了编号的消息可以还原代码）。";
   } else {
     void rewindFiles(tab, uuid, true).then((res) => {

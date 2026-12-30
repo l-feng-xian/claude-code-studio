@@ -1,4 +1,5 @@
 import { mountCliUpdates, refreshCli } from "./cliUpdates";
+import { currentProvider } from "./handoff";
 import { mountEnvironment } from "./environment";
 import { MODES } from "./composer";
 import { ico } from "./icons";
@@ -169,7 +170,7 @@ function addProviderSetting(page: HTMLElement): void {
   choices.setAttribute("aria-label", "编程助手");
   const hint = document.createElement("div");
   hint.className = "settings-desc";
-  hint.textContent = "切换后，下一轮会把近期对话文本和附件名称发给新助手。正在运行的任务由原助手完成。";
+  hint.textContent = "默认助手适用于跟随全局设置的会话。切换后，下一轮会把近期对话文本和附件名称发给新助手。正在运行的任务由原助手完成。";
   const refresh = () => {
     const selected = getProvider();
     for (const button of choices.querySelectorAll("button")) {
@@ -190,7 +191,7 @@ function addProviderSetting(page: HTMLElement): void {
       state.cliInfo = null;
       refresh();
       for (const rt of runtimes.values()) {
-        if (!rt.running && rt.provider !== provider) rt.suggestion = null;
+        if (!rt.running && rt.provider !== currentProvider(rt)) rt.suggestion = null;
       }
       emit("session-running");
       emit("session-meta");

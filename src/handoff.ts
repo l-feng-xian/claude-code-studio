@@ -1,9 +1,34 @@
-import type { Provider, SessionRuntime, Step } from "./types";
+import type { Provider, SessionRuntime, SessionTab, Step } from "./types";
 import { getProvider } from "./settings";
+import { emit, getRuntime, isRuntimeBusy, managedSessionId, scheduleSave, state, toast } from "./state";
+
+export function sessionProvider(tab: SessionTab): Provider | undefined {
+  const choice = state.sessionManager.sessionProviders[managedSessionId(tab)];
+  return choice === "claude" || choice === "codex" ? choice : undefined;
+}
+
+export function changeProvider(tab: SessionTab, choice?: Provider): void {
+  const rt = getRuntime(tab.id);
+  if (sessionProvider(tab) === choice) return;
+  if (isRuntimeBusy(rt)) {
+    toast("请等待当前会话的任务和审批结束后再切换助手");
+    return;
+  }
+  const prefs = state.sessionManager.sessionProviders;
+  if (choice) prefs[managedSessionId(tab)] = choice;
+  else delete prefs[managedSessionId(tab)];
+  // Keep rt.provider as the owner of the existing process until session_prepare.
+  if (currentProvider(rt) !== rt.provider) rt.suggestion = null;
+  scheduleSave();
+  emit("session-running");
+  emit("session-meta");
+}
 
 /** Changing the global setting must never redirect a mid-turn insert or approval. */
 export function currentProvider(rt?: SessionRuntime): Provider {
-  return rt?.running && rt.provider ? rt.provider : getProvider();
+  if (rt?.running && rt.provider) return rt.provider;
+  const tab = rt && state.sessionTabs.get(rt.tabId);
+  return (tab && sessionProvider(tab)) ?? getProvider();
 }
 
 /** Native resume already contains everything up to the last turn on that CLI.

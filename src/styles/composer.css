@@ -222,7 +222,17 @@ body[data-theme="light"] .composer.focused {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.provider-chip {
+  padding: 0 6px;
+  color: var(--text);
+  flex: 0 1 auto;
+  min-width: 30px;
+}
+.provider-chip .ico { color: var(--accent); }
+.provider-chip:disabled { cursor: default; opacity: .72; }
 .model-chip {
+  flex: 0 1 auto;
+  min-width: 42px;
   background: var(--bg-elev-2);
   border: 1px solid var(--border);
   padding: 0 10px 0 8px;
@@ -232,11 +242,27 @@ body[data-theme="light"] .composer.focused {
   background: var(--bg-hover);
   border-color: var(--border-strong);
 }
-.model-chip .model-spark {
-  color: var(--accent);
+.popover.model-menu { max-height: min(72vh, 640px); }
+.model-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
 }
+.model-heading button {
+  color: var(--accent);
+  font-size: 12px;
+  padding: 3px 6px;
+  border-radius: 5px;
+}
+.model-heading button:hover { background: var(--bg-hover); }
+.model-heading button:disabled { opacity: .5; }
+.model-options { max-height: min(34vh, 320px); overflow-y: auto; }
+.model-options .mi-body { overflow-wrap: anywhere; }
+.model-status:not(:empty) { font-size: 12px; padding: 5px 9px; color: var(--text-3); }
 
 .mode-chip {
+  flex: 0 1 auto;
+  min-width: 34px;
   padding: 0 9px 0 8px;
 }
 .mode-chip.mode-auto {

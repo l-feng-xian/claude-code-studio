@@ -22,6 +22,12 @@ import type {
   VscodeImportResult,
 } from "./types";
 
+export interface ModelOption {
+  value: string;
+  label: string;
+  desc: string;
+}
+
 export interface SessionEvent {
   tabId: string;
   kind: "message" | "batch" | "stderr" | "exit";
@@ -95,6 +101,7 @@ export interface PrepareConfig {
 export const api = {
   runtimeInfo: (tool: RuntimeTool) => invoke<CliInfo | null>("get_runtime_info", { tool }),
   cliInfo: (provider: Provider) => invoke<CliInfo>("get_cli_info", { provider }),
+  listModels: (provider: Provider, cwd: string) => invoke<ModelOption[]>("list_models", { provider, cwd }),
   checkCliUpdate: (provider: Provider) => invoke<CliUpdate>("check_cli_update", { provider }),
   installCliUpdate: (provider: Provider, checked: CliUpdate) => invoke<CliUpdate>("install_cli_update", {
     provider,
@@ -108,9 +115,12 @@ export const api = {
 
   listDir: (path: string) => invoke<{ path: string; entries: DirEntry[]; truncated: boolean }>("list_dir", { path }),
   searchFiles: (root: string, query: string, limit = 40) => invoke<string[]>("search_files", { root, query, limit }),
-  listSessions: (projectPath: string) => invoke<HistorySession[]>("list_sessions", { projectPath }),
+  listSessions: (projectPath: string, managedIds?: string[] | null) =>
+    invoke<HistorySession[]>("list_sessions", { projectPath, managedIds: managedIds ?? null }),
   importVscodeSessions: () => invoke<VscodeImportResult>("import_vscode_sessions"),
-  scanClaudeSessions: () => invoke<ScanSessionsResult>("scan_claude_sessions"),
+  scanLocalSessions: () => invoke<ScanSessionsResult>("scan_local_sessions"),
+  importCodexSessions: (selected: Record<string, string>) => invoke<void>("import_codex_sessions", { selected }),
+  codexMacros: (cwd: string) => invoke<import("./codexCommands").CodexMacro[]>("codex_macros", { cwd }),
   loadSession: (projectPath: string, sessionId: string) =>
     invoke<{ sessionId: string; hasClaude?: boolean; cwd?: string; events: any[]; total: number; truncated: boolean }>("load_session", { projectPath, sessionId }),
   readPreview: (path: string, maxBytes?: number) =>
@@ -147,6 +157,7 @@ export const api = {
     sessionId: string,
     newSessionId: string,
     target?: { uuid?: string; text?: string; timeMs?: number },
+    allowPartial = false,
   ) =>
     invoke<{ sessionId: string; path: string; lines: number }>("fork_session_transcript", {
       projectPath,
@@ -155,6 +166,7 @@ export const api = {
       targetUuid: target?.uuid ?? null,
       targetText: target?.text ?? null,
       targetTimeMs: target?.timeMs ?? null,
+      allowPartial,
     }),
 
   notifyTaskDone: (tabId: string, title: string, body: string) =>

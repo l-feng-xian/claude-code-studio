@@ -2,6 +2,7 @@ import { api } from "./backend";
 import { ico, fileIcon } from "./icons";
 import { getInitialPermissionMode } from "./settings";
 import { initTabReorder } from "./tabReorder";
+import { confirmDialog } from "./ui";
 import { disposeSession, historyLoadedFor, loadHistory } from "./session";
 import {
   DEFAULT_TITLE,
@@ -270,8 +271,21 @@ export async function forkSessionTab(tab: SessionTab, cutKey?: string): Promise<
     target = { uuid: step.uuid, text, timeMs: step.timestamp };
   }
   const newId = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : uid();
+  const source = tab.conversationId;
+  const dir = sessionCwd(tab) || project.path;
   try {
-    await api.forkTranscript(sessionCwd(tab) || project.path, tab.conversationId, newId, target);
+    try {
+      await api.forkTranscript(dir, source, newId, target);
+    } catch (error) {
+      if (String(error) !== "HISTORY_WINDOW_EXCEEDED") throw error;
+      const ok = await confirmDialog({
+        title: "仅复制最近的对话？",
+        message: "历史超过显示范围，新会话只能复制最近 450 条事件范围内的对话。原会话及文件保持不变。",
+        confirmText: "复制近期对话",
+      });
+      if (!ok || rt.running || state.sessionTabs.get(tab.id) !== tab) return null;
+      await api.forkTranscript(dir, source, newId, target, true);
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     toast(`无法${cutKey ? "回退" : "分叉"}会话：${msg}`, "error", 4600);

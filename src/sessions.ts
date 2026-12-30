@@ -309,7 +309,7 @@ async function refreshSessions(force = false, showLoading = false): Promise<void
   loadError = null;
   if (!cached || showLoading) render();
   try {
-    const sessions = await api.listSessions(scopePath);
+    const sessions = await api.listSessions(scopePath, sm().managedSessionIds);
     if (token !== loadToken) return;
     const clean = sessions.map((s) => ({ ...s, title: s.title || "新会话" }));
     clean.sort((a, b) => b.mtime - a.mtime);
@@ -1661,7 +1661,9 @@ function openGroupMenu(x: number, y: number, group: SessionGroup): void {
 /* Scan local sessions + selective import                              */
 /* ------------------------------------------------------------------ */
 
-type ScanTab = "all" | "vscode-active" | "vscode-archived" | "unmanaged";
+type ScanTab = "all" | "claude" | "codex" | "vscode-active" | "vscode-archived" | "unmanaged";
+
+const scanSource = { claude: "Claude Code", codex: "Codex", mixed: "Claude Code + Codex", studio: "Studio" };
 
 interface ScanUiState {
   loading: boolean;
@@ -1714,10 +1716,11 @@ function openScanModal(): void {
   };
   document.addEventListener("keydown", scanKeyHandler, true);
   renderScanModal();
+  const pending = scanState;
   void (async () => {
     try {
-      const res = await api.scanClaudeSessions();
-      if (!scanState) return;
+      const res = await api.scanLocalSessions();
+      if (scanState !== pending) return;
       scanState.loading = false;
       scanState.result = res;
       const archived = new Set<string>(res.vscode?.archivedIds || []);
@@ -1734,7 +1737,7 @@ function openScanModal(): void {
       scanState.vscodeTitles = titles;
       renderScanModal();
     } catch (err) {
-      if (!scanState) return;
+      if (scanState !== pending) return;
       scanState.loading = false;
       scanState.error = err instanceof Error ? err.message : String(err);
       renderScanModal();
@@ -1760,7 +1763,19 @@ function scanIsManaged(id: string): boolean {
 }
 
 function scanTitle(s: ScannedSession): string {
-  return scanState?.vscodeTitles[s.id] || s.title || "新会话";
+  return scanState?.vscodeTitles[s.id] || s.title || `${scanSource[s.source]} 会话 ${s.id.slice(0, 8)}`;
+}
+
+function matchesScanTab(s: ScannedSession, tab: ScanTab, archived: Set<string>): boolean {
+  const claude = s.source === "claude" || s.source === "mixed";
+  switch (tab) {
+    case "claude": return claude;
+    case "codex": return s.source === "codex" || s.source === "mixed";
+    case "vscode-active": return claude && !archived.has(s.id);
+    case "vscode-archived": return archived.has(s.id);
+    case "unmanaged": return !scanIsManaged(s.id);
+    default: return true;
+  }
 }
 
 function scanVisibleSessions(): ScannedSession[] {
@@ -1768,12 +1783,9 @@ function scanVisibleSessions(): ScannedSession[] {
   if (!st?.result) return [];
   const q = st.query.trim().toLowerCase();
   return st.result.sessions.filter((s) => {
-    const managed = scanIsManaged(s.id);
-    if (st.tab === "vscode-active" && st.vscodeArchived.has(s.id)) return false;
-    if (st.tab === "vscode-archived" && !st.vscodeArchived.has(s.id)) return false;
-    if (st.tab === "unmanaged" && managed) return false;
+    if (!matchesScanTab(s, st.tab, st.vscodeArchived)) return false;
     if (q) {
-      const hay = `${scanTitle(s)}\n${s.projectName}\n${s.projectPath}\n${s.id}`.toLowerCase();
+      const hay = [scanTitle(s), s.projectName, s.projectPath, s.id, s.threadId, scanSource[s.source]].join("\n").toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1840,7 +1852,7 @@ function renderScanRow(s: ScannedSession, group: ScanGroup, section: HTMLElement
 
   const main = el("span", "scan-main");
   main.appendChild(el("span", "scan-row-title", scanTitle(s)));
-  const metaParts = [formatAgeShort(s.mtime), s.id.slice(0, 8)];
+  const metaParts = [scanSource[s.source], formatAgeShort(s.mtime), s.id.slice(0, 8)];
   if (s.projectPath) metaParts.push(s.projectPath);
   else metaParts.push(s.encodedProject);
   main.appendChild(el("span", "scan-row-meta", metaParts.join(" · ")));
@@ -1848,6 +1860,7 @@ function renderScanRow(s: ScannedSession, group: ScanGroup, section: HTMLElement
 
   const tags = el("span", "scan-tags");
   if (managed) tags.appendChild(el("span", "scan-tag tag-imported", "已导入"));
+  if (s.codexArchived) tags.appendChild(el("span", "scan-tag tag-archived", "Codex 归档"));
   if (st.vscodeArchived.has(s.id)) tags.appendChild(el("span", "scan-tag tag-archived", "VS Code 归档"));
   if (st.vscodeOpen.has(s.id)) tags.appendChild(el("span", "scan-tag tag-open", "VS Code 打开"));
   if (!s.projectPath) tags.appendChild(el("span", "scan-tag tag-warn", "缺少项目路径"));
@@ -1865,7 +1878,7 @@ function renderScanGroups(): void {
     const empty = el("div", "scan-state");
     const hasFilter = !!st.query.trim() || st.tab !== "all";
     empty.appendChild(el("div", "scan-state-title", hasFilter ? "没有匹配的会话" : "没有找到会话"));
-    empty.appendChild(el("div", "scan-state-sub", hasFilter ? "换一个关键词，或切换到「全部」查看所有已扫描到的会话。" : "未找到本地 Claude Code 或 Studio 会话记录。"));
+    empty.appendChild(el("div", "scan-state-sub", hasFilter ? "换一个关键词，或切换到「全部」查看所有已扫描到的会话。" : "未找到本地 Claude Code、Codex 或 Studio 会话记录。"));
     if (hasFilter) {
       const reset = el("button", "btn btn-ghost", "清除搜索与筛选");
       reset.addEventListener("click", () => {
@@ -1983,7 +1996,7 @@ function renderScanModal(): void {
 
   if (st.loading) {
     const body = el("div", "scan-state");
-    body.innerHTML = `<div class="spinner"></div><div>正在扫描本机会话…</div><div class="scan-state-sub">读取本地 Claude Code、Studio 会话和 VS Code 元数据</div>`;
+    body.innerHTML = `<div class="spinner"></div><div>正在扫描本机会话…</div><div class="scan-state-sub">读取本地 Claude Code、Codex、Studio 会话和 VS Code 元数据</div>`;
     card.appendChild(body);
   } else if (st.error) {
     const body = el("div", "scan-state");
@@ -2015,15 +2028,17 @@ function renderScanModal(): void {
     toolbar.appendChild(searchWrap);
 
     const chips = el("div", "scan-chips");
-    const archivedSet = st.vscodeArchived;
-    const defs: Array<{ key: ScanTab; label: string; count: number }> = [
-      { key: "all", label: "全部", count: sessions.length },
-      { key: "vscode-active", label: "VS Code 活跃", count: sessions.filter((s) => !archivedSet.has(s.id)).length },
-      { key: "vscode-archived", label: "VS Code 归档", count: sessions.filter((s) => archivedSet.has(s.id)).length },
-      { key: "unmanaged", label: "未导入", count: sessions.filter((s) => !scanIsManaged(s.id)).length },
+    const defs: Array<{ key: ScanTab; label: string }> = [
+      { key: "all", label: "全部" },
+      { key: "claude", label: "Claude Code" },
+      { key: "codex", label: "Codex" },
+      { key: "vscode-active", label: "VS Code 活跃" },
+      { key: "vscode-archived", label: "VS Code 归档" },
+      { key: "unmanaged", label: "未导入" },
     ];
     for (const d of defs) {
-      const b = el("button", `scan-chip${st.tab === d.key ? " active" : ""}`, `${d.label} · ${d.count}`);
+      const count = sessions.filter(s => matchesScanTab(s, d.key, st.vscodeArchived)).length;
+      const b = el("button", `scan-chip${st.tab === d.key ? " active" : ""}`, `${d.label} · ${count}`);
       b.type = "button";
       b.addEventListener("click", () => {
         st.tab = d.key;
@@ -2090,12 +2105,17 @@ async function runScanImport(): Promise<void> {
   }
 }
 
-async function applyScannedImport(selected: ScannedSession[], result: ScanSessionsResult): Promise<void> {
+export async function applyScannedImport(selected: ScannedSession[], result: ScanSessionsResult): Promise<void> {
+  const native = selected.filter(s => s.nativeCodex);
+  if (native.length) {
+    await api.importCodexSessions(Object.fromEntries(native.map(s => [s.id, s.projectPath])));
+  }
   const manager = state.sessionManager;
   const base = Array.isArray(manager.managedSessionIds) ? new Set(manager.managedSessionIds) : new Set<string>();
   if (!manager.sessionProjects) manager.sessionProjects = {};
   for (const s of selected) {
     base.add(s.id);
+    if (s.codexArchived && !manager.archivedIds.includes(s.id)) manager.archivedIds.push(s.id);
     if (s.projectPath) manager.sessionProjects[s.id] = normalizePath(s.projectPath);
   }
   manager.managedSessionIds = [...base];

@@ -165,6 +165,45 @@ impl History {
         };
         tx.execute(sql, params![id, project, cwd, title, thread, now()])
             .map_err(|e| e.to_string())?;
+        Self::write_events(&tx, id, events)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Import a snapshot once. Never overwrite newer Studio messages or rebind a thread.
+    pub fn import_codex(
+        &mut self,
+        id: &str,
+        cwd: &str,
+        title: &str,
+        modified: i64,
+        events: &[Value],
+    ) -> Result<()> {
+        let tx = self.0.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO conversations (id,project,cwd,title,thread,modified)
+             SELECT ?1,?2,?2,?3,?1,?4 WHERE NOT EXISTS (
+                 SELECT 1 FROM conversations WHERE thread=?1 OR id=?1
+             )",
+                params![id, cwd, title, modified],
+            )
+            .map_err(|e| e.to_string())?;
+        if inserted == 0 {
+            let same: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND thread=?1 AND cwd=?2)",
+                params![id, cwd], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            return if same {
+                Ok(())
+            } else {
+                Err("会话关联已变化，请重新扫描".into())
+            };
+        }
+        Self::write_events(&tx, id, events)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn write_events(tx: &rusqlite::Transaction<'_>, id: &str, events: &[Value]) -> Result<()> {
         if !events.is_empty() {
             let mut insert = tx
                 .prepare("INSERT INTO events(conversation,data) VALUES (?1,?2)")
@@ -175,7 +214,7 @@ impl History {
                     .map_err(|e| e.to_string())?;
             }
         }
-        tx.commit().map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub fn append(&self, id: &str, event: &Value) -> Result<()> {
@@ -236,7 +275,7 @@ impl History {
         let mut query = self
             .0
             .prepare(
-                "SELECT id,project,cwd,title,modified,
+                "SELECT id,project,cwd,title,modified,thread,
           (SELECT count(*) FROM events WHERE conversation=id)
           FROM conversations ORDER BY modified DESC",
             )
@@ -255,7 +294,8 @@ impl History {
                 Ok(Some(
                     json!({"id":r.get::<_,String>(0)?, "projectPath":root,"projectName":name,
                 "encodedProject":root,"cwd":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,
-                "mtime":r.get::<_,i64>(4)?,"messages":r.get::<_,i64>(5)?,"size":0}),
+                "mtime":r.get::<_,i64>(4)?,"threadId":r.get::<_,Option<String>>(5)?,
+                "messages":r.get::<_,i64>(6)?,"size":0}),
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -268,7 +308,14 @@ impl History {
             let Some(mut item) = row.map_err(|e| e.to_string())? else {
                 continue;
             };
-            if let Some(&i) = index.get(item["id"].as_str().unwrap_or_default()) {
+            let matched = index.get(item["id"].as_str().unwrap_or_default());
+            item["source"] = json!(match (matched.is_some(), item["threadId"].is_string()) {
+                (true, true) => "mixed",
+                (false, true) => "codex",
+                (true, false) => "claude",
+                (false, false) => "studio",
+            });
+            if let Some(&i) = matched {
                 let old = &sessions[i];
                 item["mtime"] = json!(old["mtime"].as_i64().max(item["mtime"].as_i64()));
                 item["size"] = old["size"].clone();

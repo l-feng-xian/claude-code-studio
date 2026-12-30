@@ -1,6 +1,8 @@
 mod claude;
 mod cli_update;
 mod codex;
+mod codex_sessions;
+mod models;
 mod history;
 mod fsops;
 mod git;
@@ -131,6 +133,7 @@ pub fn run() {
         .manage(claude::SessionManager::new())
         .invoke_handler(tauri::generate_handler![
             cli_update::get_cli_info,
+            models::list_models,
             cli_update::get_runtime_info,
             cli_update::check_cli_update,
             cli_update::install_cli_update,
@@ -142,7 +145,9 @@ pub fn run() {
             fsops::search_files,
             fsops::list_sessions,
             fsops::import_vscode_sessions,
-            fsops::scan_claude_sessions,
+            fsops::scan_local_sessions,
+            codex_sessions::import_codex_sessions,
+            codex_sessions::codex_macros,
             fsops::load_session,
             fsops::read_file_preview,
             fsops::read_media_bytes,

@@ -1,4 +1,4 @@
-import { api } from "./backend";
+import { api, type ModelOption } from "./backend";
 import { fileIcon, ico } from "./icons";
 import { changeEffort, changeMode, changeModel, interruptSession, loadHistory, sendPrompt } from "./session";
 import {
@@ -20,7 +20,9 @@ import {
   toForward,
 } from "./state";
 import type { Attachment, EffortLevel, PermissionMode, SessionTab } from "./types";
-import { currentProvider } from "./handoff";
+import { changeProvider, currentProvider, sessionProvider } from "./handoff";
+import { codexCommands, codexItems, expandMacro, type CodexMacro } from "./codexCommands";
+import { hudSessionTokens } from "./hudtrack";
 import { promptTextDialog, confirmDialog, isPopoverOpen, openLightbox, openPopover, closePopover } from "./ui";
 import {
   MAX_ATTACHMENTS,
@@ -39,7 +41,7 @@ import {
   makeTextAttachment,
   prepareImageAttachment,
 } from "./util";
-import { getContextUsageThreshold } from "./settings";
+import { getContextUsageThreshold, providerLabel } from "./settings";
 
 let textarea: HTMLTextAreaElement;
 let predictionGhost: HTMLElement;
@@ -50,6 +52,7 @@ let attachRow: HTMLElement;
 let chipsRow: HTMLElement;
 let btnStop: HTMLButtonElement;
 let btnAttach: HTMLButtonElement;
+let btnProvider: HTMLButtonElement;
 let btnModel: HTMLButtonElement;
 let btnMode: HTMLButtonElement;
 let btnSend: HTMLButtonElement;
@@ -170,7 +173,7 @@ function modeInfo(tab: SessionTab) {
 function modelLabel(tab: SessionTab, rt: ReturnType<typeof getRuntime>): string {
   if (currentProvider(rt) === "codex") {
     const model = tab.codexModel || (rt.provider === "codex" && rt.effectiveModel);
-    return ["Codex", model !== "Codex" && model, EFFORT_LABEL[tab.codexEffort || ""]].filter(Boolean).join(" · ");
+    return [model && model !== "Codex" ? model : "默认", EFFORT_LABEL[tab.codexEffort || ""]].filter(Boolean).join(" · ");
   }
   let name: string;
   if (tab.model) {
@@ -200,6 +203,8 @@ export function initComposer(): void {
   btnStop = document.getElementById("btn-stop") as HTMLButtonElement;
   btnAttach = document.getElementById("btn-attach") as HTMLButtonElement;
   btnModel = document.getElementById("btn-model") as HTMLButtonElement;
+  btnProvider = document.getElementById("btn-provider") as HTMLButtonElement;
+  btnProvider.addEventListener("click", openProviderMenu);
   btnMode = document.getElementById("btn-mode") as HTMLButtonElement;
   btnSend = document.getElementById("btn-send") as HTMLButtonElement;
 
@@ -216,10 +221,14 @@ export function initComposer(): void {
   // The context ring is a button: clicking it asks Claude to compact the conversation (/compact).
   const requestCompact = () => {
     const tab = activeSessionTab();
-    if (!tab || composerContext.hidden || currentProvider(getRuntime(tab.id)) === "codex") return;
+    if (!tab || composerContext.hidden) return;
     const rt = getRuntime(tab.id);
     if (rt.historyLoading) return;
     const wasRunning = rt.running;
+    if (currentProvider(rt) === "codex") {
+      void sendPrompt(tab, "/compact", { silent: true, attachments: [], contextFiles: [] });
+      return;
+    }
     void sendPrompt(tab, "/compact").then((ok) => {
       if (ok) toast(wasRunning ? "已请求压缩：当前任务完成后执行 /compact" : "已请求压缩上下文（/compact）", "info", 2200);
     });
@@ -322,6 +331,7 @@ export function initComposer(): void {
   });
 
   on("active", () => {
+    if (isPopoverOpen(btnProvider) || isPopoverOpen(btnModel) || isPopoverOpen(btnMode)) closePopover();
     closeTriggerMenu();
     syncComposer(true);
   });
@@ -373,6 +383,18 @@ export function syncComposer(forceBind = false): void {
     }
   }
   renderAttachments(tab);
+  const provider = currentProvider(rt);
+  btnProvider.disabled = rt.running;
+  btnProvider.innerHTML = ico(provider === "codex" ? "terminal" : "spark");
+  const label = document.createElement("span");
+  label.className = "chip-text";
+  label.textContent = providerLabel(provider);
+  btnProvider.append(label);
+  btnProvider.title = rt.running ? "当前任务结束后可切换助手" :
+    (sessionProvider(tab) ? "已为本会话指定助手" : "跟随全局设置") + " · 点击切换";
+  btnAttach.title = currentProvider(rt) === "codex"
+    ? "添加图片、文本或代码文件。PDF 将通过本地路径提供给 Codex"
+    : "添加附件：图片、PDF、文本/代码文件（也可粘贴或拖入）";
   // The session page takes the colour of the current permission mode (see chat.css).
   const sessionView = document.getElementById("session-view");
   if (sessionView) sessionView.dataset.mode = modeInfo(tab).value;
@@ -423,8 +445,9 @@ function updateContextChip(tab: SessionTab, rt: ReturnType<typeof getRuntime>): 
     // The one place context usage is shown: amber from 70%, red from 85%, as claude-hud colours its bar.
     composerContext.classList.toggle("warn", level === "warn");
     composerContext.classList.toggle("high", level === "crit");
-    composerContext.setAttribute("role", codex ? "status" : "button");
-    composerContext.tabIndex = codex ? -1 : 0;
+    if (codex) composerContext.title += "\n点击请求 Codex 压缩上下文";
+    composerContext.setAttribute("role", "button");
+    composerContext.tabIndex = 0;
   } else {
     composerContext.hidden = true;
     composerContext.replaceChildren();
@@ -435,7 +458,7 @@ function updateContextChip(tab: SessionTab, rt: ReturnType<typeof getRuntime>): 
 function predictionPlaceholder(rt: ReturnType<typeof getRuntime> | undefined): string {
   if (currentProvider(rt) === "codex") return rt?.running
     ? "Codex 正在处理… 按 Enter 追加指示"
-    : "给 Codex 分配任务…  (@ 文件 · Enter 发送 · Shift+Enter 换行)";
+    : "给 Codex 分配任务…  (/ 命令 · @ 文件 · Enter 发送)";
   return rt?.running
     ? "Claude 正在处理… 输入内容后按 Enter 将直接插入当前任务"
     : "给 Claude 分配任务…  (/ 命令 · @ 文件 · Enter 发送 · Shift+Enter 换行)";
@@ -483,9 +506,9 @@ function updateModelChip(): void {
   const tab = activeSessionTab();
   if (!tab) return;
   const rt = getRuntime(tab.id);
-  btnModel.innerHTML = `${ico("spark", "model-spark")}<span class="chip-text"></span>`;
-  (btnModel.querySelector(".chip-text") as HTMLElement).textContent = modelLabel(tab, rt);
-  btnModel.title = "切换模型与推理强度";
+  const label = modelLabel(tab, rt);
+  btnModel.replaceChildren(Object.assign(document.createElement("span"), { className: "chip-text", textContent: label }));
+  btnModel.title = label + " · 切换模型与推理强度";
 }
 
 function updateModeChip(tab: SessionTab): void {
@@ -532,9 +555,11 @@ function renderAttachments(tab: SessionTab): void {
       name.textContent = att.name;
       chip.append(img, name, rm);
     } else {
+      const linkedPdf = att.kind === "pdf" && currentProvider(getRuntime(tab.id)) === "codex";
       const kindLabel = att.kind === "pdf" ? "PDF 文档" : "文本文件";
       const note = att.truncated ? `\n文件较长，仅附加了开头约 ${formatBytes(MAX_TEXT_ATTACHMENT_BYTES)}` : "";
       chip.title = `${att.name} · ${formatBytes(att.size)} · ${kindLabel}，将作为文档附件读取${note}${att.path ? "\n点击预览原文件" : ""}`;
+      if (linkedPdf) chip.title = "Codex 将收到本地 PDF 路径，读取取决于本机工具和文件权限";
       const ic = document.createElement("span");
       ic.className = "att-ico";
       ic.innerHTML = fileIcon(att.path || att.name, 18);
@@ -548,6 +573,7 @@ function renderAttachments(tab: SessionTab): void {
       const size = document.createElement("span");
       size.className = "att-size";
       size.textContent = `${att.kind === "pdf" ? "PDF" : "文本"} · ${formatBytes(att.size)}${att.truncated ? " · 已截断" : ""}`;
+      if (linkedPdf) size.textContent = "PDF · 本地路径";
       texts.append(name, size);
       if (att.path) {
         texts.addEventListener("click", () => {
@@ -729,6 +755,100 @@ async function onSendClick(): Promise<void> {
   await submit();
 }
 
+let macroCache: { cwd: string; at: number; result: Promise<CodexMacro[]> } | undefined;
+function macrosFor(tab: SessionTab) {
+  const cwd = sessionCwd(tab) || "";
+  if (!macroCache || macroCache.cwd !== cwd || Date.now() - macroCache.at > 15_000) {
+    macroCache = { cwd, at: Date.now(), result: api.codexMacros(cwd).then(v => v || []).catch(() => []) };
+  }
+  return macroCache.result;
+}
+
+/** Local actions never send slash text, clear attached files or silently consume a prompt. */
+async function runCodexCommand(tab: SessionTab, text: string): Promise<void> {
+  const rt = getRuntime(tab.id);
+  const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text);
+  if (!match) { await sendPrompt(tab); return; }
+  const [, command, args = ""] = match;
+  const clear = (draft = "") => {
+    tab.draft = draft;
+    if (activeSessionTab() === tab) textarea.value = draft;
+    scheduleSave();
+  };
+  if (!Object.hasOwn(codexCommands, command)) {
+    const macro = (await macrosFor(tab)).find(m => m.name === command);
+    if (activeSessionTab() !== tab || tab.draft.trim() !== text) return;
+    if (!macro || currentProvider(rt) !== "codex") {
+      toast("此命令不可用，请输入 /help 查看支持的命令", "info");
+      return;
+    }
+    try { await sendPrompt(tab, expandMacro(macro, args)); }
+    catch (e) { toast(e instanceof Error ? e.message : String(e), "error"); }
+    return;
+  }
+  if (args && !["model", "effort", "plan", "review", "init"].includes(command)) {
+    toast("此命令不接受附加参数"); return;
+  }
+  if (rt.running && ["model", "effort", "plan", "permissions", "compact", "fork"].includes(command)) {
+    toast("请等待当前 Codex 任务结束"); return;
+  }
+  if (command === "review" || command === "init") {
+    const prompt = command === "review" ? "请审查当前工作区的改动，按严重程度列出问题、文件位置和验证建议，不修改文件。"
+      : "请检查当前项目，创建或完善 AGENTS.md，保留已有的项目约定。";
+    await sendPrompt(tab, [prompt, args].filter(Boolean).join("\n"));
+    return;
+  }
+  if (command === "compact") {
+    if (tab.attachments.length || tab.contextFiles.length) { toast("压缩命令不接受附件或文件，请先移除"); return; }
+    if (await sendPrompt(tab, "/compact", { silent: true }) && tab.draft.trim() === text) clear();
+    return;
+  }
+  if (command === "effort" && args && !["default", "low", "medium", "high", "xhigh"].includes(args)) {
+    toast("可用强度为 default、low、medium、high 或 xhigh"); return;
+  }
+  clear();
+  switch (command) {
+    case "model":
+      if (!args) openModelMenu();
+      else changeModel(tab, args === "default" ? "" : args);
+      return;
+    case "effort":
+      if (!args) openModelMenu();
+      else changeEffort(tab, args === "default" ? "" : args as EffortLevel);
+      return;
+    case "permissions": openModeMenu(); return;
+    case "plan":
+      changeMode(tab, "plan");
+      if (args) {
+        clear(args);
+        await sendPrompt(tab, "请先给出实施计划，不修改文件。\n" + args);
+      } else toast("已切换为只读模式");
+      return;
+    case "mention": clear("@"); textarea.setSelectionRange(1, 1); updateTriggerMenu(); return;
+    case "context": case "usage": case "status": {
+      const u = rt.provider === "codex" ? rt.usage : undefined;
+      const tokens = hudSessionTokens(rt);
+      const limits = rt.hud.codexLimits;
+      toast([modelLabel(tab, rt), modeInfo(tab).label,
+        u?.contextWindow ? `上下文 ${u.contextUsed} / ${u.contextWindow}` : "上下文暂未上报",
+        `会话词元 ${tokens.input + tokens.output + tokens.cacheRead + tokens.cacheCreate}`,
+        limits?.fiveHour != null ? `5 小时 ${limits.fiveHour}%` : "",
+        limits?.sevenDay != null ? `本周 ${limits.sevenDay}%` : ""].filter(Boolean).join(" · "), "info", 5800);
+      return;
+    }
+    case "help": toast(Object.keys(codexCommands).map(n => "/" + n).join("  "), "info", 6500); return;
+    case "skills": {
+      const names = (await macrosFor(tab)).filter(m => m.kind === "skill").map(m => "/" + m.name);
+      toast(names.join("  ") || "未找到本机用户或项目技能", "info", 6000);
+      return;
+    }
+    default: {
+      const ids: Record<string,string> = { resume: "btn-history", new: "btn-new-session", diff: "diff-stats" };
+      document.getElementById(ids[command] || "btn-" + command)?.click();
+    }
+  }
+}
+
 async function submit(): Promise<void> {
   const tab = activeSessionTab();
   if (!tab) return;
@@ -743,17 +863,19 @@ async function submit(): Promise<void> {
       return;
     }
     await loadHistory(tab);
+    if (activeSessionTab() !== tab || rt.historyError || textarea.value.trim() !== text) return;
   }
   // While Claude is working, sendPrompt inserts the message into the running task instead of waiting.
   tab.draft = textarea.value;
-  await sendPrompt(tab);
+  if (currentProvider(rt) === "codex" && text.startsWith("/")) await runCodexCommand(tab, text);
+  else await sendPrompt(tab);
   // sendPrompt clears draft on success; keep textarea in sync either way.
   const cur = activeSessionTab();
   if (cur && cur.id === tab.id) {
     textarea.value = cur.draft;
     autoResize();
     refreshSendEnabled();
-    focusComposer();
+    if (!isPopoverOpen()) focusComposer();
   }
 }
 
@@ -877,6 +999,10 @@ async function attachFromFile(file: File, tab: SessionTab): Promise<void> {
     return;
   }
   if (isPdfFile(name, file.type)) {
+    if (currentProvider(getRuntime(tab.id)) === "codex") {
+      toast("请通过添加附件选择本地 PDF，Codex 需要文件路径");
+      return;
+    }
     if (attachmentFull(tab)) return;
     if (file.size > MAX_PDF_ATTACHMENT_BYTES) {
       toast(`PDF 过大（${formatBytes(file.size)}，上限 ${formatBytes(MAX_PDF_ATTACHMENT_BYTES)}），未添加`, "info", 2800);
@@ -1025,7 +1151,13 @@ function onTextareaKeyDown(ev: KeyboardEvent): void {
     return;
   }
   if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !composing) {
-    if (menuState) {
+    if (menuState && menuState.items.length) {
+      if (menuState.kind === "slash" && boundTabId && currentProvider(getRuntime(boundTabId)) === "codex"
+          && menuState.query === menuState.items[menuState.active]?.value) {
+        ev.preventDefault();
+        void submit();
+        return;
+      }
       ev.preventDefault();
       selectTriggerItem(menuState.active);
       return;
@@ -1105,10 +1237,17 @@ function updateTriggerMenu(): void {
   }
   // Slash: the whole input starts with "/" and has no whitespace yet.
   const slash = /^\/([^\s]*)$/.exec(value);
-  if (slash && currentProvider(getRuntime(tab.id)) === "claude") {
+  if (slash) {
     const query = slash[1];
-    const items = slashItems(query, tab);
-    openTriggerMenu({ kind: "slash", query, start: 0, end: value.length, items, active: 0, loading: false, token: 0 });
+    const codex = currentProvider(getRuntime(tab.id)) === "codex";
+    const items = codex ? codexItems(query, []) : slashItems(query, tab);
+    const token = ++searchToken;
+    openTriggerMenu({ kind: "slash", query, start: 0, end: value.length, items, active: 0, loading: false, token });
+    if (codex) void macrosFor(tab).then(macros => {
+      if (menuState?.token !== token || activeSessionTab() !== tab || currentProvider(getRuntime(tab.id)) !== "codex") return;
+      menuState.items = codexItems(query, macros);
+      renderTriggerMenu();
+    });
     return;
   }
   // Mention: last "@" before the caret, preceded by whitespace/start/bracket.
@@ -1322,81 +1461,127 @@ function popoverMenu(): HTMLElement {
   return menu;
 }
 
+function choice(menu: HTMLElement, title: string, desc: string, selected: boolean, onClick: () => void, disabled = false): void {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "menu-item" + (selected ? " selected" : "");
+  b.disabled = disabled;
+  const check = document.createElement("span");
+  check.className = "mi-check";
+  check.innerHTML = selected ? ico("check") : "";
+  const body = document.createElement("span");
+  body.className = "mi-body";
+  body.append(Object.assign(document.createElement("span"), { className: "mi-label", textContent: title }));
+  if (desc) body.append(Object.assign(document.createElement("span"), { className: "mi-desc", textContent: desc }));
+  b.append(check, body);
+  b.onclick = () => { closePopover(); onClick(); };
+  menu.append(b);
+}
+
+function openProviderMenu(): void {
+  const tab = activeSessionTab();
+  if (!tab || getRuntime(tab.id).running) return;
+  if (isPopoverOpen(btnProvider)) return closePopover();
+  const menu = popoverMenu();
+  menu.append(Object.assign(document.createElement("div"), { className: "menu-section", textContent: "当前会话的编程助手" }));
+  for (const value of [undefined, "claude", "codex"] as const) {
+    choice(menu, value ? providerLabel(value) : "跟随全局设置", value ? "" : "当前为 " + providerLabel(),
+      sessionProvider(tab) === value, () => {
+        closeTriggerMenu();
+        changeProvider(tab, value);
+      });
+  }
+  menu.append(Object.assign(document.createElement("div"), {
+    className: "menu-section", textContent: "切换后，下一轮会把近期对话文本和附件名称发给新助手。"
+  }));
+  openPopover(btnProvider, menu, { placement: "top", width: 264, className: "provider-menu" });
+}
+
+const modelCache = new Map<string, { models: ModelOption[]; expires: number }>();
+const modelRequests = new Map<string, Promise<ModelOption[]>>();
+
 function openModelMenu(): void {
   const tab = activeSessionTab();
   if (!tab) return;
-  if (isPopoverOpen(btnModel)) {
-    closePopover();
-    return;
-  }
+  if (isPopoverOpen(btnModel)) return closePopover();
   const rt = getRuntime(tab.id);
+  const provider = currentProvider(rt);
+  const codex = provider === "codex";
+  const cwd = sessionCwd(tab) || "";
+  const key = JSON.stringify([provider, cwd]);
   const menu = popoverMenu();
-  const section = (text: string) => {
-    const s = document.createElement("div");
-    s.className = "menu-section";
-    s.textContent = text;
-    menu.appendChild(s);
-  };
-  const item = (opts: { selected?: boolean; title: string; desc?: string; disabled?: boolean; onClick: () => void; icon?: string; danger?: boolean }) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = `menu-item${opts.selected ? " selected" : ""}${opts.disabled ? " disabled" : ""}${opts.danger ? " danger" : ""}`;
-    b.disabled = !!opts.disabled;
-    const check = document.createElement("span");
-    check.className = "mi-check";
-    check.innerHTML = opts.selected ? ico("check") : "";
-    const body = document.createElement("span");
-    body.className = "mi-body";
-    const t = document.createElement("span");
-    t.className = "mi-label";
-    t.textContent = opts.title;
-    body.appendChild(t);
-    if (opts.desc) {
-      const d = document.createElement("span");
-      d.className = "mi-desc";
-      d.textContent = opts.desc;
-      body.appendChild(d);
+  const head = document.createElement("div");
+  head.className = "menu-section model-heading";
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.textContent = "刷新";
+  head.append(providerLabel(provider) + " 模型", refresh);
+  const status = document.createElement("div");
+  status.className = "model-status";
+  status.setAttribute("role", "status");
+  const options = popoverMenu();
+  options.classList.add("model-options");
+  menu.append(head, status, options);
+  const valid = () => activeSessionTab() === tab && currentProvider(rt) === provider && (sessionCwd(tab) || "") === cwd;
+  const render = (models?: ModelOption[]) => {
+    options.replaceChildren();
+    const selected = (codex ? tab.codexModel : tab.model) || "";
+    const disabled = codex && rt.running;
+    const pick = (id: string) => {
+      if (valid() && !(codex && rt.running)) changeModel(tab, id);
+    };
+    const effective = rt.provider === provider && rt.effectiveModel;
+    choice(options, "跟随设置", effective && !selected ? "当前为 " + effective : "使用 CLI 默认模型",
+      !selected, () => pick(""), disabled);
+    const rows = models || (codex ? [] : MODELS.slice(1));
+    for (const m of rows) {
+      choice(options, m.label, m.desc || (m.label !== m.value ? m.value : ""),
+        selected === m.value, () => pick(m.value), disabled);
     }
-    b.append(check, body);
-    b.addEventListener("click", () => {
-      closePopover();
-      opts.onClick();
-    });
-    menu.appendChild(b);
+    const custom = !!selected && !rows.some(m => m.value === selected);
+    choice(options, custom ? selected : "指定模型…", "手动输入模型 ID", custom, async () => {
+      const model = await promptTextDialog({ title: providerLabel(provider) + " 模型 ID", value: selected });
+      if (model?.trim()) pick(model.trim());
+    }, disabled);
   };
-
-  const codex = currentProvider(rt) === "codex";
-  section(codex ? "Codex 模型" : "模型");
-  if (codex) {
-    item({ title: "跟随设置", desc: "使用 Codex CLI 配置的默认模型", selected: !tab.codexModel,
-      disabled: rt.running, onClick: () => changeModel(tab, "") });
-    item({ title: tab.codexModel || "指定模型…", desc: "输入当前账号可用的模型 ID", selected: !!tab.codexModel,
-      disabled: rt.running, onClick: async () => {
-        const model = await promptTextDialog({ title: "Codex 模型 ID", value: tab.codexModel });
-        if (model?.trim()) changeModel(tab, model.trim());
-      } });
-  } else for (const m of MODELS) {
-    const desc = m.value === "" && rt.provider === "claude" && rt.effectiveModel ? `${m.desc}（当前：${rt.effectiveModel}）` : m.desc;
-    item({
-      title: m.label,
-      desc,
-      selected: tab.model === m.value,
-      onClick: () => changeModel(tab, m.value),
-    });
-  }
-  menu.appendChild(Object.assign(document.createElement("div"), { className: "menu-sep" }));
-  section(rt.running ? "推理强度（当前任务结束后可调整）" : "推理强度（Effort）");
+  menu.append(Object.assign(document.createElement("div"), { className: "menu-sep" }),
+    Object.assign(document.createElement("div"), { className: "menu-section",
+      textContent: rt.running ? "推理强度（当前任务结束后可调整）" : "推理强度（Effort）" }));
   for (const e of EFFORTS) {
     if (codex && e.value === "max") continue;
-    item({
-      title: e.label,
-      desc: codex && !e.value ? "由 Codex 决定" : e.desc,
-      selected: (codex ? tab.codexEffort || "" : tab.effort) === e.value,
-      disabled: rt.running,
-      onClick: () => changeEffort(tab, e.value),
-    });
+    choice(menu, e.label, codex && !e.value ? "由 Codex 决定" : e.desc,
+      (codex ? tab.codexEffort || "" : tab.effort) === e.value,
+      () => { if (valid() && !rt.running) changeEffort(tab, e.value); }, rt.running);
   }
-  openPopover(btnModel, menu, { placement: "top", align: "start", width: 300, className: "model-menu" });
+  let cached = modelCache.get(key);
+  render(cached?.models || []);
+  const popover = openPopover(btnModel, menu, { placement: "top", width: 320, className: "model-menu" });
+  async function fetchModels() {
+    refresh.disabled = true;
+    status.textContent = "正在从 CLI 读取模型…";
+    const request = modelRequests.get(key) ?? api.listModels(provider, cwd);
+    modelRequests.set(key, request);
+    try {
+      const models = await request;
+      if (!models.length) throw new Error("CLI 未返回可选模型");
+      cached = { models, expires: Date.now() + 300_000 };
+      modelCache.set(key, cached);
+      if (modelCache.size > 16) modelCache.delete(modelCache.keys().next().value!);
+      if (!valid() || !menu.isConnected) return;
+      render(models);
+      status.textContent = "";
+    } catch (err) {
+      if (!valid() || !menu.isConnected) return;
+      render(cached?.models);
+      status.textContent = String(err) + (cached ? "，仍显示上次列表" : codex ? "，可手动指定模型" : "，显示内置选项");
+    } finally {
+      if (modelRequests.get(key) === request) modelRequests.delete(key);
+      refresh.disabled = false;
+      if (menu.isConnected) popover.reposition();
+    }
+  }
+  refresh.onclick = () => void fetchModels();
+  if (!cached || Date.now() >= cached.expires) void fetchModels();
 }
 
 async function openModeMenu(): Promise<void> {

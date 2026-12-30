@@ -4,6 +4,61 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 
+test("per-session assistant survives draft binding and reopen without changing sibling tabs", async t => {
+  const vite = await createServer({
+    configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const prefs = new Map();
+  globalThis.localStorage = { getItem: k => prefs.get(k) ?? null, setItem: (k, v) => prefs.set(k, v) };
+  globalThis.window = { setTimeout: () => 1, clearTimeout() {} };
+  const load = name => vite.ssrLoadModule("/src/" + name + ".ts");
+  const { state, getRuntime, bindConversation, removeSessionTab, buildPersisted } = await load("state");
+  const { currentProvider, changeProvider, sessionProvider } = await load("handoff");
+  const { setProvider, getProvider } = await load("settings");
+  const { changeModel, sendPrompt } = await load("session");
+  const { api } = await load("backend");
+  const a = { id: "a", projectId: "p", attachments: [], contextFiles: [], draft: "kept", model: "sonnet" };
+  const b = { ...a, id: "b" };
+  state.projects.push({ id: "p", path: "/repo" });
+  for (const tab of [a, b]) state.sessionTabs.set(tab.id, tab);
+  const rt = getRuntime(a.id);
+  changeProvider(a, "codex");
+  changeModel(a, "listed-model");
+  assert.equal(a.model, "sonnet");
+  assert.equal(a.draft, "kept");
+  assert.equal(currentProvider(rt), "codex");
+  assert.equal(getProvider(), "claude");
+  assert.equal(currentProvider(getRuntime(b.id)), "claude");
+  let config;
+  api.sessionPrepare = async c => { config = c; };
+  api.sessionSend = async () => {};
+  assert.equal(await sendPrompt(a), true);
+  assert.equal(config.provider, "codex");
+  assert.equal(config.model, "listed-model");
+  changeProvider(a, "claude");
+  assert.equal(sessionProvider(a), "codex");
+  bindConversation(a, "thread");
+  const saved = buildPersisted();
+  assert.deepEqual(saved.sessionManager.sessionProviders, { thread: "codex" });
+  removeSessionTab(a.id);
+  const reopened = { ...a, id: "c" };
+  state.sessionTabs.set(reopened.id, reopened);
+  const revived = getRuntime(reopened.id);
+  assert.equal(currentProvider(revived), "codex");
+  changeProvider(reopened, "claude");
+  setProvider("codex");
+  assert.equal(currentProvider(revived), "claude");
+  assert.equal(currentProvider(getRuntime(b.id)), "codex");
+  changeProvider(reopened, undefined);
+  assert.equal(currentProvider(revived), "codex");
+  changeProvider(b, "claude");
+  removeSessionTab(b.id);
+  assert.deepEqual(buildPersisted().sessionManager.sessionProviders, {});
+  assert.deepEqual(saved.sessionManager.sessionProviders, { thread: "codex" });
+});
+
 test("Claude → Codex → Claude, including reload and a mid-turn preference change", async t => {
   const vite = await createServer({
     configFile: false, server: { middlewareMode: true, hmr: false, watch: null },

@@ -9,10 +9,11 @@
    ring beside the «+» button already shows it.
    ------------------------------------------------------------------ */
 import { api } from "./backend";
+import { currentProvider } from "./handoff";
 import { openGitGraph } from "./gitgraph";
 import { ico } from "./icons";
 import { hudSessionTokens, hudTurnTokens } from "./hudtrack";
-import { getHudSettings, setHudSetting, type HudSettingKey, type HudSettings } from "./settings";
+import { providerLabel, getHudSettings, setHudSetting, type HudSettingKey, type HudSettings } from "./settings";
 import { activeSessionTab, basename, on, peekRuntime, projectById, scopeKey, sessionCwd, state } from "./state";
 import type { GitBriefStatus, HudAgent, HudRateLimits, HudState, HudTool, SessionRuntime, SessionTab } from "./types";
 import { openPopover } from "./ui";
@@ -114,7 +115,6 @@ function quotaClass(pct: number, pace: UsagePace | null): string {
   return "is-blue";
 }
 
-/** A ten-cell bar, as claude-hud draws with `█` and `░`. */
 function bar(pct: number, colorClass: string): HTMLElement {
   const wrap = el("span", `hud-bar ${colorClass}`);
   const fill = el("span", "hud-bar-fill");
@@ -227,6 +227,7 @@ async function fetchUsageFile(path: string): Promise<void> {
 
 /** Plan limits: what the stream reported, completed by the external snapshot when one is configured. */
 function usageOf(rt: SessionRuntime, s: HudSettings): HudRateLimits | null {
+  if (currentProvider(rt) === "codex") return rt.hud.codexLimits ?? null;
   let fromFile: HudRateLimits | null = null;
   if (s.usageFile) {
     const fresh = usageFile && usageFile.path === s.usageFile && Date.now() - usageFile.at < USAGE_FILE_TTL_MS;
@@ -331,29 +332,23 @@ function iconSpan(name: string, cls = "hud-svg"): HTMLElement {
   return n;
 }
 
-/** `◐ Bash: npm run build`: a state mark, a name and an optional dim tail. */
-function part(mark: string, markCls: string, name: string, nameCls: string, extra?: string): HTMLElement {
+function part(icon: string, tone: string, name: string, nameClass: string, extra?: string): HTMLElement {
   const p = el("span", "hud-part");
-  p.appendChild(el("span", `hud-ico ${markCls}`, mark));
-  p.appendChild(el("span", nameCls, name));
-  if (extra) p.appendChild(el("span", "hud-dim", extra));
+  p.append(iconSpan(icon, "hud-svg " + tone), el("span", "hud-name " + nameClass, name));
+  if (extra) p.append(el("span", "hud-dim", extra));
   return p;
 }
 
-/** A labelled fact: `费用 $0.0123`. */
-function fact(label: string, ...values: Array<string | HTMLElement>): HTMLElement {
-  const p = el("span", "hud-part");
-  p.appendChild(el("span", "hud-label", label));
-  for (const v of values) {
-    if (typeof v === "string") p.appendChild(el("span", "hud-val hud-mono", v));
-    else p.appendChild(v);
-  }
-  return p;
+function metric(label: string, value: string, title: string): HTMLElement {
+  const cell = el("div", "hud-metric");
+  cell.title = title;
+  cell.append(el("span", "hud-label", label), el("span", "hud-val hud-mono", value));
+  return cell;
 }
 
 /** One line of the panel: the matter on the left (cut with an ellipsis), a dim figure on the right. */
-function row(cls: string, main: HTMLElement, tail?: string, title?: string, wrap = false): HTMLElement {
-  const r = el("div", `hud-row${wrap ? " wrap" : ""}${cls ? ` ${cls}` : ""}`);
+function row(cls: string, main: HTMLElement, tail?: string, title?: string): HTMLElement {
+  const r = el("div", "hud-row " + cls);
   const m = el("span", "hud-row-main");
   m.appendChild(main);
   r.appendChild(m);
@@ -362,26 +357,27 @@ function row(cls: string, main: HTMLElement, tail?: string, title?: string, wrap
   return r;
 }
 
-/** The running task's elapsed time, then how long the last task took. */
-function runRow(rt: SessionRuntime): HTMLElement | null {
+function statusOf(rt: SessionRuntime) {
+  if (rt.permissions.some(p => p.state === "pending" || p.state === "submitting")) return "waiting";
+  if (rt.running) return "running";
+  return rt.error ? "error" : "idle";
+}
+
+function statusBadge(rt: SessionRuntime, s: HudSettings): HTMLElement {
   const h = rt.hud;
-  if (!(h.turnStartedAt > 0)) return null;
-  const summary = `已完成的任务：${h.turnCount} 个，累计运行 ${fmtElapsed(h.totalRunMs)}`;
-  const main = el("span", "hud-part");
-  if (rt.running) {
-    main.classList.add("is-running");
-    main.appendChild(el("span", "mini-spin hud-spin"));
-    main.appendChild(el("span", "", "已运行"));
-    const t = el("span", "hud-val hud-mono hud-time");
-    t.dataset.from = String(h.turnStartedAt);
-    main.appendChild(t);
-    return row("hud-run", main, undefined, `任务开始于 ${clock(h.turnStartedAt)}\n${summary}`);
+  const status = statusOf(rt);
+  const badge = el("span", "hud-status is-" + status);
+  const timed = s.runTime && h.turnStartedAt > 0 && (rt.running || h.turnEndedAt >= h.turnStartedAt);
+  const labels = { running: "运行中", waiting: "待确认", idle: timed ? "上次" : "空闲", error: "出错" };
+  badge.append(el("span", "hud-dot"), el("span", "hud-state", labels[status]));
+  if (timed) {
+    const time = el("span", "hud-time hud-mono");
+    if (rt.running) time.dataset.from = String(h.turnStartedAt);
+    else time.textContent = fmtElapsed(h.turnEndedAt - h.turnStartedAt);
+    badge.append(time);
+    badge.title = `${rt.running ? "当前" : "上次"}任务开始于 ${clock(h.turnStartedAt)}\n已完成 ${h.turnCount} 个任务，累计运行 ${fmtElapsed(h.totalRunMs)}`;
   }
-  const ms = Math.max(0, h.turnEndedAt - h.turnStartedAt);
-  main.appendChild(iconSpan("clock"));
-  main.appendChild(el("span", "", "任务用时"));
-  main.appendChild(el("span", "hud-val hud-mono", fmtElapsed(ms)));
-  return row("hud-run", main, undefined, `上一个任务 ${clock(h.turnStartedAt)} 开始，用时 ${fmtElapsed(ms)}\n${summary}`);
+  return badge;
 }
 
 function todoListTitle(todos: HudState["todos"]): string {
@@ -396,8 +392,10 @@ function todoRow(h: HudState, rt: SessionRuntime, now: number): HTMLElement | nu
   const current = todos.find((t) => t.status === "in_progress");
   // A finished list is old news a minute on; one still open stays until it is picked up again.
   if (!current && (completed < todos.length || !(rt.running || now - lastActivityAt(h) <= ACTIVITY_HOLD_MS))) return null;
-  const main = part(current ? "▸" : "✓", current ? "is-amber" : "is-green", current?.content ?? "全部完成", "");
-  return row("hud-todo", main, `(${completed}/${todos.length})`, todoListTitle(todos));
+  const main = part(current ? "list" : "check", current ? "hud-accent" : "is-green", current?.content ?? "全部完成", "");
+  const task = row("hud-todo", main, `${completed}/${todos.length}`, todoListTitle(todos));
+  task.append(bar(completed / todos.length * 100, current ? "hud-accent" : "is-green"));
+  return task;
 }
 
 /** Up to three agents: running ones first, then those that finished in the last minute. */
@@ -415,11 +413,12 @@ function shownAgents(agents: HudAgent[], now: number): HudAgent[] {
 /** `◐ Explore: Finding auth code (12s)`. The model is in the tooltip. */
 function agentRow(a: HudAgent): HTMLElement {
   const running = a.status === "running";
-  const main = part(running ? "◐" : "✓", running ? "is-amber" : "is-green", cut(a.type, 20) || "agent", "hud-agent-type", a.description ? `: ${cut(a.description, 60)}` : "");
+  const main = part(running ? "fork" : "check", running ? "hud-agent-type" : "is-green",
+    cut(a.type, 20) || "agent", "hud-agent-type", a.description);
   const title = [running ? "子代理运行中" : "子代理已完成", a.model ? `模型：${shortModel(a.model) ?? a.model}` : "", a.description ?? ""]
     .filter(Boolean)
     .join("\n");
-  if (!running) return row("hud-agent", main, `(${fmtElapsed((a.end ?? Date.now()) - a.start)})`, title);
+  if (!running) return row("hud-agent", main, fmtElapsed((a.end ?? Date.now()) - a.start), title);
   const r = row("hud-agent", main, undefined, title);
   const time = el("span", "hud-row-tail hud-mono hud-time");
   time.dataset.from = String(a.start);
@@ -448,7 +447,7 @@ function toolRows(h: HudState, rt: SessionRuntime, now: number): HTMLElement[] {
   if (!tools.length || (!rt.running && now - lastActivityAt(h) > ACTIVITY_HOLD_MS)) return [];
   const rows: HTMLElement[] = [];
   for (const t of tools.filter((x) => x.status === "running").slice(-3)) {
-    const main = part("◐", "is-run", shortToolName(t.name), "hud-cyan", t.target ? `: ${shortTarget(t)}` : "");
+    const main = part("terminal", "hud-cyan", shortToolName(t.name), "hud-cyan", shortTarget(t));
     rows.push(row("hud-tool", main, undefined, [t.name, t.target ?? ""].filter(Boolean).join("\n")));
   }
   const counts = new Map<string, [number, number]>();
@@ -464,12 +463,16 @@ function toolRows(h: HudState, rt: SessionRuntime, now: number): HTMLElement[] {
     let shown = 0;
     for (const [name, [ok, failed]] of counts) {
       if (shown >= MAX_TOOL_COUNTS) break;
-      if (shown++) main.appendChild(el("span", "hud-sep", "·"));
-      if (ok) main.appendChild(part("✓", "is-green", shortToolName(name), "", ` ×${ok}`));
-      if (failed) main.appendChild(part("✗", "is-red", shortToolName(name), "", ` ×${failed}`));
+      shown++;
+      for (const [count, icon, tone] of [[ok, "check", "is-green"], [failed, "close", "is-red"]] as const) {
+        if (!count) continue;
+        const chip = part(icon, tone, shortToolName(name), "", "×" + count);
+        chip.title = name + (icon === "check" ? " 成功 " : " 失败 ") + count + " 次";
+        main.append(chip);
+      }
     }
     if (counts.size > MAX_TOOL_COUNTS) main.appendChild(el("span", "hud-dim", ` +${counts.size - MAX_TOOL_COUNTS}`));
-    rows.push(row("hud-tools", main, undefined, undefined, true));
+    rows.push(row("hud-tools", main));
   }
   return rows;
 }
@@ -477,8 +480,8 @@ function toolRows(h: HudState, rt: SessionRuntime, now: number): HTMLElement[] {
 /** An MCP server whose latest call failed is worth a glance even once the tools are gone. */
 function mcpErrorRow(h: HudState): HTMLElement | null {
   if (!h.mcpErrors.length) return null;
-  const main = part("⚠", "is-red", h.mcpErrors.join(", "), "");
-  return row("hud-mcp-errors", main, undefined, "最近一次调用出错的 MCP 服务器", true);
+  const main = part("alert", "is-red", h.mcpErrors.join(", "), "");
+  return row("hud-mcp-errors", main, undefined, "最近一次调用出错的 MCP 服务器");
 }
 
 /** The session folder and its branch; click opens Git Graph. */
@@ -487,16 +490,20 @@ function gitRow(tab: SessionTab): HTMLElement | null {
   if (!cwd) return null;
   const st = gitFor(cwd);
   const main = el("span", "hud-part");
-  main.appendChild(el("span", "hud-path", basename(cwd) || cwd));
+  const folder = el("span", "hud-folder");
+  folder.append(iconSpan("folder"), el("span", "hud-path", basename(cwd) || cwd));
+  main.append(folder);
   if (st === undefined) {
-    main.appendChild(el("span", "hud-dim", " git:(…)"));
+    main.append(el("span", "hud-dim", "…"));
   } else if (st) {
-    main.appendChild(el("span", "hud-dim", " git:("));
-    main.appendChild(el("span", "hud-branch", st.branch));
-    if (st.dirty) main.appendChild(el("span", "is-amber", "*"));
-    if (st.ahead > 0) main.appendChild(el("span", "hud-branch", ` ↑${st.ahead}`));
-    if (st.behind > 0) main.appendChild(el("span", "hud-branch", ` ↓${st.behind}`));
-    main.appendChild(el("span", "hud-dim", ")"));
+    const branch = el("span", "hud-branch");
+    branch.append(iconSpan("branch"), el("span", "hud-name", st.branch));
+    if (st.dirty) branch.append(el("span", "hud-dot is-amber"));
+    const repo = el("span", "hud-repo");
+    repo.append(branch);
+    if (st.ahead > 0) repo.append(el("span", "hud-mono hud-cyan", `↑${st.ahead}`));
+    if (st.behind > 0) repo.append(el("span", "hud-mono hud-cyan", `↓${st.behind}`));
+    main.append(repo);
   }
   const r = row("hud-git", main, undefined, `会话目录：${cwd}`);
   if (st) {
@@ -510,7 +517,15 @@ function gitRow(tab: SessionTab): HTMLElement | null {
     lines.push("点击打开 Git Graph");
     r.title = lines.join("\n");
     r.classList.add("is-link");
+    r.setAttribute("role", "button");
+    r.tabIndex = 0;
     r.addEventListener("click", () => openGitGraph());
+    r.addEventListener("keydown", ev => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        r.click();
+      }
+    });
   }
   return r;
 }
@@ -521,23 +536,17 @@ function usageRow(rt: SessionRuntime, s: HudSettings): HTMLElement | null {
   const now = Date.now();
   const main = el("span", "hud-part");
   const lines: string[] = ["套餐用量（5 小时滚动窗口与每周窗口）"];
-  const window = (label: string, pct: number | null, resetAt: number | null, windowMs: number, what: string): void => {
-    if (main.childElementCount) main.appendChild(el("span", "hud-sep", "·"));
-    main.appendChild(el("span", "hud-label", label));
+  const addWindow = (label: string, pct: number, resetAt: number | null, windowMs: number): void => {
     const left = resetAt && resetAt > now ? fmtUntil(resetAt - now) : "";
-    if (pct === 100) {
-      main.appendChild(el("span", "hud-val is-red", "已达上限"));
-      if (left) main.appendChild(el("span", "hud-dim", ` ${left} 后重置`));
-      lines.push(`${what}：已达到用量上限${left ? `，${left} 后重置` : ""}`);
-      return;
-    }
     const pace = s.usagePace ? usagePace(pct, resetAt, windowMs, now) : null;
-    const tone = quotaClass(pct ?? 0, pace);
-    main.appendChild(bar(pct ?? 0, tone));
-    main.appendChild(el("span", `hud-val hud-mono ${tone}`, pct === null ? "--" : `${pct}%`));
-    if (isPaceAlert(pace)) main.appendChild(el("span", quotaClass(0, pace), "▲"));
-    if (left) main.appendChild(el("span", "hud-dim", ` ${left} 后重置`));
-    lines.push(`${what}：${pct === null ? "未知" : `${pct}%`}${left ? `，${left} 后重置` : ""}${isPaceAlert(pace) ? "，按当前速度会在重置前用完" : ""}`);
+    const tone = quotaClass(pct, pace);
+    const alert = pct < 100 && isPaceAlert(pace);
+    const meter = el("span", "hud-meter");
+    meter.append(el("span", "hud-label", label), bar(pct, tone),
+      el("span", "hud-val hud-mono " + tone, `${alert ? "▲" : ""}${pct}%`));
+    if (left) meter.append(el("span", "hud-reset", left + " 后重置"));
+    main.append(meter);
+    lines.push(`${label}：${pct >= 100 ? "已达到用量上限" : pct + "%"}${left ? "，" + left + " 后重置" : ""}${alert ? "，按当前速度会在重置前用完" : ""}`);
   };
   if (usage.balanceLabel) {
     main.appendChild(el("span", "hud-val", usage.balanceLabel));
@@ -545,30 +554,29 @@ function usageRow(rt: SessionRuntime, s: HudSettings): HTMLElement | null {
   }
   const paceSeven = s.usagePace ? usagePace(usage.sevenDay, usage.sevenDayResetAt, SEVEN_DAY_MS, now) : null;
   // The weekly window only appears once it matters, as in claude-hud.
-  const showSeven = usage.sevenDay !== null && (usage.sevenDay >= SEVEN_DAY_SHOW || isPaceAlert(paceSeven) || usage.sevenDay === 100);
-  window(showSeven ? "5h" : "用量", usage.fiveHour, usage.fiveHourResetAt, FIVE_HOUR_MS, "5 小时窗口");
-  if (showSeven) window("本周", usage.sevenDay, usage.sevenDayResetAt, SEVEN_DAY_MS, "每周窗口");
+  const showSeven = usage.sevenDay !== null && (usage.fiveHour === null || usage.sevenDay >= SEVEN_DAY_SHOW || isPaceAlert(paceSeven) || usage.sevenDay === 100);
+  if (usage.fiveHour !== null) addWindow("5 小时", usage.fiveHour, usage.fiveHourResetAt, FIVE_HOUR_MS);
+  if (showSeven && usage.sevenDay !== null) addWindow("本周", usage.sevenDay, usage.sevenDayResetAt, SEVEN_DAY_MS);
+  if (!main.childElementCount) return null;
   return row("hud-usage", main, undefined, lines.join("\n"));
 }
 
-function costRow(tab: SessionTab, rt: SessionRuntime, s: HudSettings): HTMLElement | null {
-  const u = rt.usage;
-  // Seen from zero spend, so a session that starts today counts everything it costs.
-  const today = s.dailyCost ? noteDailyCost(tab, u.costUsd) : 0;
-  if (!(u.costUsd > 0)) return null;
-  const main = fact("费用", fmtUsd(u.costUsd));
-  if (s.dailyCost && today > 0) {
-    main.appendChild(el("span", "hud-sep", "·"));
-    main.appendChild(el("span", "hud-label", "今日"));
-    main.appendChild(el("span", "hud-val hud-mono", fmtUsd(today)));
+function costMetrics(tab: SessionTab, rt: SessionRuntime, s: HudSettings): HTMLElement[] {
+  const cost = rt.usage.costUsd;
+  if (!(cost > 0)) return [];
+  const cells = [metric("会话费用", fmtUsd(cost), "当前会话累计费用（Claude Code 按模型定价估算）")];
+  if (s.dailyCost) {
+    const today = noteDailyCost(tab, cost);
+    if (today > 0) cells.push(metric("今日费用", fmtUsd(today), "今日全部会话的合计费用"));
   }
-  return row("hud-cost", main, undefined, s.dailyCost ? `当前会话的累计费用\n今日全部会话：${fmtUsd(today)}` : "当前会话的累计费用（Claude Code 按模型定价估算）");
+  return cells;
 }
 
 function speedRow(rt: SessionRuntime): HTMLElement | null {
   const speed = rt.hud.speed;
   if (speed === null || !(speed > 0)) return null;
-  return row("hud-speed", fact("速度", `${speed < 100 ? speed.toFixed(1) : Math.round(speed)} tok/s`), undefined, "最近一个任务的平均输出速度（输出 token ÷ 模型响应时间）");
+  const basis = rt.provider === "codex" ? "任务总耗时，含工具调用" : "模型响应时间";
+  return metric("输出速度", `${speed < 100 ? speed.toFixed(1) : Math.round(speed)} tok/s`, `最近一个任务的平均输出速度（输出 token ÷ ${basis}）`);
 }
 
 function tokensRow(rt: SessionRuntime): HTMLElement | null {
@@ -582,15 +590,17 @@ function tokensRow(rt: SessionRuntime): HTMLElement | null {
     `输入 ${total.input.toLocaleString("en-US")} · 输出 ${total.output.toLocaleString("en-US")} · 缓存 ${(total.cacheCreate + total.cacheRead).toLocaleString("en-US")}`,
   ];
   if (turnSum > 0) lines.push(`上一个任务 ${turnSum.toLocaleString("en-US")} tokens`);
-  return row("hud-tokens", fact("词元", fmtK(sum)), undefined, lines.join("\n"));
+  return metric("词元总量", fmtK(sum), lines.join("\n"));
 }
 
 function envRow(tab: SessionTab, rt: SessionRuntime): HTMLElement | null {
   const project = projectById(tab.projectId);
   if (!project) return null;
-  const counts = envFor(project.path);
-  const init = rt.init;
+  const codex = currentProvider(rt) === "codex";
+  const counts = codex ? null : envFor(project.path);
+  const init = currentProvider(rt) === rt.provider ? rt.init : undefined;
   const parts: Array<[number, string]> = [];
+  if (codex && rt.hud.mcp.length) parts.push([rt.hud.mcp.length, "已用 MCP"]);
   if (counts) {
     if (counts.claudeMd > 0) parts.push([counts.claudeMd, "CLAUDE.md"]);
     if (counts.rules > 0) parts.push([counts.rules, "规则"]);
@@ -603,18 +613,18 @@ function envRow(tab: SessionTab, rt: SessionRuntime): HTMLElement | null {
   }
   if (!parts.length) return null;
   const main = el("span", "hud-part");
-  parts.forEach(([count, label], i) => {
-    if (i) main.appendChild(el("span", "hud-sep", "·"));
-    main.appendChild(el("span", "hud-val hud-mono", String(count)));
-    main.appendChild(el("span", "hud-dim", ` ${label}`));
-  });
+  for (const [count, label] of parts) {
+    const entry = el("span", "hud-entry");
+    entry.append(el("span", "hud-val hud-mono", String(count)), el("span", "hud-dim", label));
+    main.append(entry);
+  }
   const lines: string[] = ["当前会话加载的配置"];
   if (init?.mcpServers.length) lines.push(`MCP：${init.mcpServers.map((m) => (m.status && m.status !== "connected" ? `${m.name}（${m.status}）` : m.name)).join("、")}`);
   if (init?.skills.length) lines.push(`技能：${init.skills.join("、")}`);
   if (init?.agents.length) lines.push(`子代理：${init.agents.join("、")}`);
   if (rt.hud.skills.length) lines.push(`本次会话用过：${rt.hud.skills.join("、")}`);
   if (rt.hud.mcp.length) lines.push(`调用过的 MCP：${rt.hud.mcp.join("、")}`);
-  return row("hud-env", main, undefined, lines.join("\n"), true);
+  return row("hud-env", main, undefined, lines.join("\n"));
 }
 
 /* ----------------------------- the panel ----------------------------- */
@@ -659,102 +669,95 @@ function iconButton(icon: string, label: string, onClick: () => void): HTMLButto
 function signature(tab: SessionTab, rt: SessionRuntime, s: HudSettings, now: number): string {
   const h = rt.hud;
   const u = rt.usage;
+  if (s.minimized) {
+    if (s.dailyCost && currentProvider(rt) === "claude") noteDailyCost(tab, u.costUsd);
+    return JSON.stringify([tab.id, currentProvider(rt), s.minimized, s.runTime, statusOf(rt), rt.running, h.turnStartedAt]);
+  }
   const cwd = sessionCwd(tab);
   const project = projectById(tab.projectId);
   const st = cwd && s.git ? gitFor(cwd) : null;
-  const env = s.env && project ? envFor(project.path) : null;
+  const codex = currentProvider(rt) === "codex";
+  const env = s.env && project && !codex ? envFor(project.path) : null;
   const usage = s.usage ? usageOf(rt, s) : null;
   const active = rt.running || now - lastActivityAt(h) <= ACTIVITY_HOLD_MS;
-  const counts: string[] = [];
-  for (const t of h.tools) {
-    if (t.status !== "running") counts.push(`${t.status}:${t.name}`);
-  }
-  counts.sort();
   return JSON.stringify([
-    tab.id, s, u.costUsd, rt.running, active,
+    tab.id, cwd, s, u.costUsd, rt.running, statusOf(rt), active, codex,
     h.turnStartedAt, h.turnEndedAt, h.turnCount, h.totalRunMs, h.speed,
     s.tokens ? [hudSessionTokens(rt), hudTurnTokens(rt)] : null,
     active ? h.tools.map((t) => [t.name, t.target, t.status]) : [],
-    active ? shownAgents(h.agents, now).map((a) => [a.id, a.type, a.model, a.description, a.status]) : [],
+    active ? shownAgents(h.agents, now).map((a) => [a.id, a.type, a.model, a.description, a.status, a.start, a.end]) : [],
     h.todos.map((t) => [t.content, t.status]),
     rt.init ? [rt.init.mcpServers, rt.init.skills, rt.init.agents] : null,
     h.skills, h.mcp, h.mcpErrors,
     st === undefined ? "loading" : st,
     env === undefined ? "loading" : env,
-    usage,
-    s.dailyCost ? noteDailyCost(tab, u.costUsd) : 0,
+    usage, usage ? Math.floor(now / 60_000) : null,
+    s.dailyCost && !codex ? noteDailyCost(tab, u.costUsd) : 0,
   ]);
 }
 
-/** Collapsed to a capsule in the corner: the running clock while Claude works, otherwise just a mark. */
 function buildCapsule(rt: SessionRuntime, s: HudSettings): void {
-  const b = el("button", "hud-capsule") as HTMLButtonElement;
+  const b = el("button", "hud-capsule is-" + statusOf(rt)) as HTMLButtonElement;
   b.type = "button";
-  b.title = "展开状态面板";
-  b.setAttribute("aria-label", "展开状态面板");
+  b.title = providerLabel(currentProvider(rt)) + " · 展开状态面板";
+  b.setAttribute("aria-label", b.title);
+  b.append(iconSpan("activity"));
   if (rt.running && s.runTime && rt.hud.turnStartedAt > 0) {
-    b.classList.add("is-running");
-    b.appendChild(el("span", "mini-spin hud-spin"));
     const t = el("span", "hud-time hud-mono");
     t.dataset.from = String(rt.hud.turnStartedAt);
-    b.appendChild(t);
-  } else {
-    b.appendChild(iconSpan("activity", "hud-capsule-ico"));
+    b.append(t);
   }
   b.addEventListener("click", () => setHudSetting("minimized", false));
-  root!.appendChild(b);
+  root!.append(b);
 }
 
 function build(tab: SessionTab, rt: SessionRuntime, s: HudSettings): void {
   if (!root) return;
   const panel = root;
+  const provider = currentProvider(rt);
   const h = rt.hud;
   const now = Date.now();
+  const previousScroll = panel.dataset.tab === tab.id ? panel.querySelector(".hud-body")?.scrollTop : 0;
   panel.replaceChildren();
+  panel.dataset.tab = tab.id;
+  panel.dataset.provider = provider;
   panel.classList.toggle("is-min", s.minimized);
   if (s.minimized) {
     buildCapsule(rt, s);
     return;
   }
 
-  // What is happening now, then the session's standing facts.
-  const activity: Array<HTMLElement | null> = [];
-  if (s.runTime) activity.push(runRow(rt));
-  if (s.todos) activity.push(todoRow(h, rt, now));
-  if (s.agents) for (const a of shownAgents(h.agents, now)) activity.push(agentRow(a));
-  if (s.tools) activity.push(...toolRows(h, rt, now));
-  activity.push(mcpErrorRow(h));
-  const facts: Array<HTMLElement | null> = [];
-  if (s.git) facts.push(gitRow(tab));
-  if (s.usage) facts.push(usageRow(rt, s));
-  if (s.cost) facts.push(costRow(tab, rt, s));
-  if (s.speed) facts.push(speedRow(rt));
-  if (s.tokens) facts.push(tokensRow(rt));
-  if (s.env) facts.push(envRow(tab, rt));
-
-  const body = el("div", "hud-body");
-  let inActivity = true;
-  let divided = false;
-  for (const r of [...activity, ...facts]) {
-    if (!r) continue;
-    const isFact = facts.includes(r);
-    if (isFact && inActivity) {
-      inActivity = false;
-      if (body.childElementCount && !divided) {
-        body.appendChild(el("div", "hud-sep-row"));
-        divided = true;
-      }
-    }
-    body.appendChild(r);
-  }
-
   const head = el("div", "hud-head");
   const gear = iconButton("sliders", "状态面板设置：选择显示哪些信息", () => openHudMenu(gear));
-  head.appendChild(el("span", "hud-title", "状态"));
-  head.appendChild(iconButton("minus", "最小化状态面板", () => setHudSetting("minimized", true)));
-  head.appendChild(gear);
-  head.classList.toggle("has-body", body.childElementCount > 0);
+  const title = el("span", "hud-title", providerLabel(provider));
+  title.prepend(iconSpan(provider === "codex" ? "terminal" : "spark"));
+  head.append(title, statusBadge(rt, s),
+    iconButton("minus", "最小化状态面板", () => setHudSetting("minimized", true)), gear);
+
+  const body = el("div", "hud-body");
+  const group = (name: string, items: Array<HTMLElement | null>) => {
+    const section = el("div", "hud-group " + name);
+    for (const item of items) if (item) section.append(item);
+    if (section.childElementCount) body.append(section);
+  };
+  group("hud-activity", [
+    s.todos ? todoRow(h, rt, now) : null,
+    ...(s.agents ? shownAgents(h.agents, now).map(agentRow) : []),
+    ...(s.tools ? toolRows(h, rt, now) : []),
+    mcpErrorRow(h),
+  ]);
+  group("hud-facts", [
+    s.git ? gitRow(tab) : null,
+    s.usage ? usageRow(rt, s) : null,
+    s.env ? envRow(tab, rt) : null,
+  ]);
+  group("hud-metrics", [
+    ...(s.cost && provider === "claude" ? costMetrics(tab, rt, s) : []),
+    s.speed ? speedRow(rt) : null,
+    s.tokens ? tokensRow(rt) : null,
+  ]);
   panel.append(head, body);
+  if (previousScroll) body.scrollTop = previousScroll;
 }
 
 /** The panel's width, so the pinned prompt keeps clear of it. */
@@ -832,13 +835,13 @@ function render(): void {
 
 const TOGGLES: Array<{ key: HudSettingKey; label: string; desc: string }> = [
   { key: "runTime", label: "运行时长", desc: "任务运行时实时计时，结束后显示本次任务用时" },
-  { key: "todos", label: "任务清单进度", desc: "TodoWrite / TaskCreate 的进度与当前事项" },
+  { key: "todos", label: "任务清单进度", desc: "Codex 计划或 Claude Code 任务的进度与当前事项" },
   { key: "agents", label: "子代理", desc: "正在运行与刚完成的子代理及其耗时" },
   { key: "tools", label: "工具活动", desc: "正在运行的工具与已完成工具的次数" },
-  { key: "usage", label: "套餐用量", desc: "5 小时与每周限额；需要 Claude Code 或外部用量文件提供数据" },
+  { key: "usage", label: "套餐用量", desc: "显示助手上报的 5 小时与每周限额，Claude Code 也支持外部用量文件" },
   { key: "git", label: "目录与 Git 分支", desc: "会话所在文件夹、当前分支、未提交标记、领先 / 落后上游的提交数" },
-  { key: "cost", label: "费用", desc: "当前会话的累计费用" },
-  { key: "dailyCost", label: "今日费用", desc: "今天所有会话的合计费用" },
+  { key: "cost", label: "费用", desc: "Claude Code 上报的当前会话累计费用" },
+  { key: "dailyCost", label: "今日费用", desc: "Claude Code 今日合计费用" },
   { key: "speed", label: "输出速度", desc: "最近一个任务的输出 tokens/秒" },
   { key: "tokens", label: "Token 统计", desc: "会话累计 token 数" },
   { key: "env", label: "加载的配置", desc: "CLAUDE.md、规则、钩子、MCP、技能与子代理的数量" },
@@ -892,12 +895,18 @@ function openHudMenu(anchor: HTMLElement): void {
   head.textContent = "状态面板设置";
   menu.appendChild(head);
   menu.appendChild(toggleRow("显示状态面板", "在会话区右上角显示浮动的状态面板", s.enabled, (v) => setHudSetting("enabled", v)));
-  const sep = document.createElement("div");
-  sep.className = "menu-sep";
-  menu.appendChild(sep);
+  const section = (name: string) => {
+    menu.append(el("div", "menu-section", name));
+    const grid = el("div", "hud-toggle-grid");
+    menu.append(grid);
+    return grid;
+  };
+  let grid = section("任务动态");
   for (const t of TOGGLES) {
-    menu.appendChild(toggleRow(t.label, t.desc, s[t.key] as boolean, (v) => setHudSetting(t.key, v)));
+    if (t.key === "usage") grid = section("会话信息");
+    grid.append(toggleRow(t.label, t.desc, s[t.key] as boolean, (v) => setHudSetting(t.key, v)));
   }
+  menu.append(el("div", "menu-section", "用量设置"));
   menu.appendChild(toggleRow("用量消耗过快提醒", "按当前消耗速度，限额在重置前就会用完时标出 ▲", s.usagePace, (v) => setHudSetting("usagePace", v)));
   const input = document.createElement("input");
   input.type = "text";
@@ -930,8 +939,9 @@ export function initHud(): void {
   on("session-meta", schedule);
   on("session-hud", schedule);
   on("session-running", schedule);
-  // A narrower window changes what the panel can show.
-  window.addEventListener("resize", schedule);
+  on("session-permissions", schedule);
+  // Resizing the sidebar can change HUD width without resizing the window.
+  new ResizeObserver(syncBox).observe(root);
   window.addEventListener("ccs-setting-changed", (ev) => {
     const key = (ev as CustomEvent).detail?.key;
     if (typeof key === "string" && key.startsWith("hud.")) {

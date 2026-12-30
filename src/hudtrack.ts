@@ -92,6 +92,8 @@ function reindexAgents(h: HudState): void {
 /** What a tool acts on, shown next to its name while it runs. */
 function toolTarget(name: string, input: Record<string, unknown>): string | undefined {
   switch (name) {
+    case "Codex 文件修改":
+      return Array.isArray(input.changes) ? text(input.changes[0]?.path) : undefined;
     case "Read":
     case "Write":
     case "Edit":
@@ -440,12 +442,20 @@ export function hudSessionTokens(rt: SessionRuntime): TokenUsage {
   const h = rt.hud;
   const total = { ...h.settled };
   for (const u of h.usageById.values()) addUsage(total, u);
+  if (h.codexTotal) addUsage(total, h.codexTotal);
   return total;
 }
 
 /** Tokens used since the latest prompt. */
 export function hudTurnTokens(rt: SessionRuntime): TokenUsage {
   const h = rt.hud;
+  if (rt.provider === "codex") {
+    const total = h.codexTotal ?? zeroUsage();
+    const before = h.codexBeforeTurn ?? total;
+    const delta = zeroUsage();
+    for (const k of Object.keys(delta) as Array<keyof TokenUsage>) delta[k] = Math.max(0, total[k] - before[k]);
+    return delta;
+  }
   const total = { ...h.turnSettled };
   for (const id of h.turnIds) {
     const u = h.usageById.get(id);
@@ -462,6 +472,37 @@ function percentOf(v: unknown): number | null {
 
 function epochMs(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v * 1000) : null;
+}
+
+export function hudCodexUsage(rt: SessionRuntime, usage: any, history: boolean): void {
+  if (!usage?.last) return;
+  const h = rt.hud;
+  const convert = (raw: any): TokenUsage => {
+    const cacheRead = count(raw.cachedInputTokens);
+    const cacheCreate = count(raw.cacheWriteInputTokens);
+    return { input: Math.max(0, count(raw.inputTokens) - cacheRead - cacheCreate),
+      output: count(raw.outputTokens), cacheRead, cacheCreate };
+  };
+  const last = usage.last;
+  h.lastUsage = convert(last);
+  if (history) h.codexBeforeTurn = h.codexTotal;
+  h.codexTotal = convert(usage.total || last);
+  rt.usage.contextUsed = count(last.totalTokens) || count(last.inputTokens) + count(last.outputTokens);
+  rt.usage.contextWindow = count(usage.modelContextWindow);
+  rt.contextWindowReported = rt.usage.contextWindow > 0;
+  emitHud(rt);
+}
+
+export function hudCodexLimits(rt: SessionRuntime, limits: any): void {
+  const windows = [limits?.primary, limits?.secondary];
+  const five = windows.find(w => w?.windowDurationMins === 300);
+  const seven = windows.find(w => w?.windowDurationMins === 10080);
+  if (!five && !seven) return;
+  rt.hud.codexLimits = {
+    fiveHour: percentOf(five?.usedPercent), fiveHourResetAt: epochMs(five?.resetsAt),
+    sevenDay: percentOf(seven?.usedPercent), sevenDayResetAt: epochMs(seven?.resetsAt),
+  };
+  emitHud(rt);
 }
 
 /** Plan limits when a message carries them (Claude Code's status-line shape). */
@@ -481,6 +522,11 @@ function readRateLimits(msg: any): HudRateLimits | null {
 
 export function hudTurnStart(rt: SessionRuntime): void {
   const h = rt.hud;
+  h.speed = null;
+  if (rt.provider === "codex") {
+    h.codexBeforeTurn = h.codexTotal ?? zeroUsage();
+    h.todos = [];
+  }
   h.turnStartedAt = Date.now();
   h.turnEndedAt = 0;
   h.turnPending = true;
@@ -497,7 +543,7 @@ export function hudTurnEnd(rt: SessionRuntime, msg: any, completed: boolean): vo
     h.turnCount += 1;
   }
   h.turnPending = false;
-  const apiMs = count(msg?.duration_api_ms);
+  const apiMs = count(rt.provider === "codex" ? msg?.duration_ms : msg?.duration_api_ms);
   const output = hudTurnTokens(rt).output;
   if (apiMs >= MIN_API_MS_FOR_SPEED && output > 0) h.speed = output / (apiMs / 1000);
   const limits = readRateLimits(msg);

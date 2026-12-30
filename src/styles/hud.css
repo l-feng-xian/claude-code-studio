@@ -5,248 +5,249 @@
    ========================================================================== */
 
 .hud {
+  --hud-accent: var(--accent);
+  --hud-muted: color-mix(in srgb, var(--text-3) 52%, var(--text-2));
+  --hud-line: color-mix(in srgb, var(--text) 9%, transparent);
+  --hud-surface: color-mix(in srgb, var(--bg-elev) 97%, transparent);
   position: absolute;
-  top: 10px;
-  right: 14px;
+  top: 12px;
+  right: 16px;
   z-index: 6;
-  width: 300px;
+  width: clamp(252px, 32%, 292px);
   max-width: calc(100% - 28px);
-  max-height: calc(100% - 20px);
+  max-height: min(76%, 480px);
   display: flex;
   flex-direction: column;
-  background: color-mix(in srgb, var(--bg-elev) 96%, transparent);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  box-shadow: var(--shadow-lg);
-  color: var(--text-3);
+  background: var(--hud-surface);
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  border-radius: 14px;
+  box-shadow: 0 6px 22px #0002, 0 1px 4px #0001;
+  color: var(--text-2);
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
   user-select: none;
-  animation: popIn 0.12s ease;
+  overflow: hidden;
 }
-.hud[hidden] {
-  display: none;
-}
-
-/* Header: title, minimize, settings */
-.hud-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  height: 32px;
-  padding: 0 5px 0 12px;
-}
-.hud-head.has-body {
-  border-bottom: 1px solid var(--border-soft);
-}
-.hud-title {
-  flex: 1 1 auto;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-4);
-}
-.hud-btn {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  color: var(--text-4);
-  transition: background 0.12s ease, color 0.12s ease;
-}
-.hud-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-.hud-btn .ico {
-  width: 14px;
-  height: 14px;
-}
-
-/* Rows */
-.hud-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 5px 0 6px;
-}
-.hud-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 3px 12px;
-  min-width: 0;
-}
-/* A row's matter is cut with an ellipsis; its figure sits at the right. */
-.hud-row-main {
-  flex: 1 1 auto;
+.hud[data-provider="codex"] { --hud-accent: var(--blue); }
+.hud[hidden], .hud-body:empty { display: none; }
+.hud .is-green { color: var(--green); }
+.hud .is-blue, .hud-cyan { color: var(--blue); }
+.hud .is-amber { color: var(--amber); }
+.hud .is-purple, .hud-agent-type { color: var(--purple); }
+.hud .is-red { color: var(--red); }
+.hud-accent { color: var(--hud-accent); }
+.hud-mono { font-family: var(--font-mono); }
+.hud-val { color: var(--text); font-weight: 600; }
+.hud-label, .hud-dim, .hud-row-tail, .hud-reset { color: var(--hud-muted); }
+.hud-svg { display: inline-flex; flex: none; }
+.hud-svg .ico, .hud-btn .ico { width: 14px; height: 14px; }
+.hud-name, .hud-dim, .hud-path, .hud-title, .hud-metric .hud-val {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.hud-row.wrap .hud-row-main {
-  white-space: normal;
-  overflow: visible;
-}
-.hud-row-tail {
-  flex: none;
-  color: var(--text-4);
-}
-.hud-row.is-link {
-  cursor: pointer;
-}
-.hud-row.is-link:hover {
-  background: var(--bg-hover);
-}
-.hud-sep-row {
-  height: 1px;
-  margin: 5px 12px;
-  background: var(--border-soft);
-}
 
-.hud-part {
+/* Provider, task status and controls stay visible when activity scrolls. */
+.hud-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 7px 7px 7px 12px;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--hud-accent) 9%, transparent), transparent 85%);
+}
+.hud-title, .hud-status, .hud-capsule, .hud-branch, .hud-entry {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+.hud-title {
+  color: var(--text);
+  font-weight: 650;
+  font-size: 13px;
+  margin-right: 9px;
+  gap: 7px;
+}
+.hud-title .hud-svg { color: var(--hud-accent); }
+.hud-title .ico, .hud-capsule .ico { width: 16px; height: 16px; }
+.hud-status {
+  margin-right: auto;
+  white-space: nowrap;
+  border-radius: 6px;
+  padding: 2px 6px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font-size: 11px;
+  color: var(--hud-muted);
+}
+.hud .is-running { color: var(--green); }
+.hud .is-waiting { color: var(--amber); }
+.hud .is-error { color: var(--red); }
+.hud-dot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+}
+.hud-status.is-idle:has(.hud-time) .hud-dot { display: none; }
+.hud-status.is-idle .hud-time { color: var(--text-2); }
+.hud-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  border-radius: 7px;
+  color: var(--hud-muted);
+  transition: background 0.12s, color 0.12s;
+}
+.hud-btn:hover, .hud-git.is-link:hover { background: var(--bg-hover); color: var(--text); }
+.hud :focus-visible { outline: 2px solid var(--hud-accent); outline-offset: -2px; }
+
+/* Activity and workspace */
+.hud-body {
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  min-height: 0;
+}
+.hud-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  border-top: 1px solid var(--hud-line);
+  padding: 10px 12px;
+}
+.hud-row, .hud-part {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   min-width: 0;
 }
-.hud-ico {
-  flex: none;
-  width: 12px;
-  text-align: center;
-}
-.hud-sep {
-  color: var(--text-4);
-  margin: 0 2px;
-}
-
-.hud-label,
-.hud-dim {
-  color: var(--text-4);
-}
-.hud-val {
-  color: var(--text-2);
-  font-weight: 500;
-}
-.hud-mono,
-.hud-row-tail {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-.hud-path {
-  color: var(--text-2);
-}
-.hud-branch,
-.hud-cyan {
-  color: var(--blue);
-}
-.hud-agent-type {
-  color: var(--purple);
-}
-
-.hud .is-green {
-  color: var(--green);
-}
-.hud .is-blue {
-  color: var(--blue);
-}
-.hud .is-amber {
-  color: var(--amber);
-}
-.hud .is-purple {
-  color: var(--purple);
-}
-.hud .is-red {
-  color: var(--red);
-}
-.hud .is-run {
-  color: var(--amber);
-}
-
-/* Ten cells, like claude-hud's `████░░░░░░`. */
-.hud-bar {
-  display: inline-block;
-  width: 42px;
-  height: 8px;
-  flex: none;
-  border-radius: 2px;
-  background: var(--border-strong);
-  overflow: hidden;
-  -webkit-mask: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 4.2px);
-  mask: repeating-linear-gradient(90deg, #000 0 3px, transparent 3px 4.2px);
-}
-.hud-bar-fill {
-  display: block;
-  height: 100%;
-  background: currentColor;
-  transition: width 0.3s ease;
-}
-
-/* The running task: a spinner and a clock that ticks every second. */
-.hud-part.is-running .hud-spin {
-  color: var(--accent);
-}
-.hud-run .hud-val {
+.hud-row-main { min-width: 0; flex: 1; }
+.hud-row-tail { flex: none; font-size: 11px; }
+.hud-part > .hud-name { font-weight: 500; }
+.hud-part > .hud-dim { font-size: 11.5px; }
+.hud-todo {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   color: var(--text);
+  gap: 6px;
+  margin-bottom: 2px;
 }
-.hud-svg {
-  display: inline-flex;
-  color: var(--text-4);
+.hud-todo .hud-bar { grid-column: 1 / -1; height: 3px; }
+.hud-agent .hud-name, .hud-tool .hud-name { flex-shrink: 0; max-width: 42%; }
+.hud-tools .hud-row-main > .hud-part, .hud-env .hud-part { flex-wrap: wrap; gap: 4px; }
+.hud-tools .hud-part .hud-part, .hud-entry {
+  gap: 4px;
+  background: var(--bg-elev-2);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  max-width: 100%;
 }
-.hud-svg .ico {
-  width: 12px;
-  height: 12px;
-}
-
-/* Collapsed: just a capsule. It shows the running clock while Claude works. */
-.hud.is-min {
-  width: auto;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
-  animation: none;
-}
-.hud-capsule {
-  display: inline-flex;
+.hud-tools .hud-svg .ico { width: 12px; height: 12px; }
+.hud-tools .hud-part .hud-dim { flex: none; font-family: var(--font-mono); }
+.hud-mcp-errors .hud-name { color: var(--red); white-space: normal; overflow-wrap: anywhere; }
+.hud-git { padding: 3px 5px; margin: -3px -5px; border-radius: 6px; }
+.hud-git.is-link { cursor: pointer; }
+.hud-git .hud-part { flex-wrap: wrap; gap: 5px; }
+.hud-folder, .hud-repo {
+  display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.hud-folder { margin-right: auto; font-weight: 500; }
+.hud-folder .hud-svg { color: var(--hud-muted); }
+.hud-branch {
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--blue);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.hud-branch .ico { width: 12px; height: 12px; }
+.hud-git .hud-mono { font-size: 11px; }
+
+/* Quota windows and session measurements */
+.hud-usage .hud-part { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+.hud-usage .hud-part > .hud-val { overflow-wrap: anywhere; }
+.hud-meter {
+  display: flex;
+  gap: 7px;
+  font-size: 11px;
+  align-items: center;
+  white-space: nowrap;
+}
+.hud-meter .hud-label { width: 34px; color: var(--text-2); }
+.hud-meter .hud-val { min-width: 31px; text-align: right; }
+.hud-reset { width: 88px; text-align: right; }
+.hud-bar {
+  display: block;
+  flex: 1;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--hud-line);
+  overflow: hidden;
+}
+.hud-bar-fill { display: block; height: 100%; border-radius: inherit; background: currentColor; }
+.hud-metrics {
+  display: flex;
+  gap: 0;
+  padding: 9px 3px;
+  background: color-mix(in srgb, var(--bg-elev-2) 55%, transparent);
+}
+.hud-metric {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.hud-metric + .hud-metric { border-left: 1px solid var(--hud-line); }
+.hud-metric .hud-label { font-size: 11px; }
+.hud-metric .hud-val { max-width: 100%; }
+.hud-metric:only-child { flex-direction: row; justify-content: space-between; margin: 0 9px; }
+.hud-metrics:has(:nth-child(4)) { flex-wrap: wrap; row-gap: 8px; }
+.hud-metrics:has(:nth-child(4)) .hud-metric { flex-basis: 50%; }
+.hud-metric:nth-child(3):nth-last-child(2) { border: none; }
+
+.hud.is-min { width: auto; border-radius: 18px; }
+.hud-capsule {
+  color: var(--hud-accent);
   height: 28px;
   padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-elev-2) 94%, transparent);
-  color: var(--text-2);
   font-size: 11.5px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  box-shadow: var(--shadow-md);
-  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  border-radius: inherit;
 }
-.hud-capsule:hover {
-  background: var(--bg-elev-2);
-  color: var(--text);
-  border-color: var(--accent-border);
+.hud-capsule:hover { background: var(--bg-hover); }
+.hud-capsule .hud-time { color: var(--text); }
+
+/* Respond to the available conversation width, including sidebar resizing. */
+#transcript-wrap { container-type: inline-size; }
+@container (max-width: 850px) {
+  .hud-head { padding: 6px; }
+  .hud-title { font-size: 12px; margin-right: 5px; gap: 4px; }
+  .hud-status { padding-inline: 4px; gap: 4px; }
+  .hud-btn { width: 22px; }
+  .hud-metric .hud-val { font-size: 11px; }
 }
-.hud-capsule.is-running {
-  padding: 0 10px 0 8px;
-  color: var(--text);
+@container (max-width: 680px) {
+  .hud { right: 10px; top: 8px; max-height: 60%; }
+  .hud-group:not(.hud-metrics) { padding: 8px 10px; }
 }
-.hud-capsule .hud-spin {
-  color: var(--accent);
-}
-.hud-capsule-ico {
-  display: inline-flex;
-  color: var(--text-3);
-}
-.hud-capsule-ico .ico {
-  width: 15px;
-  height: 15px;
+@container (max-width: 300px) {
+  .hud-title { font-size: 0; gap: 0; }
+  .hud-reset { display: none; }
 }
 
 /* The panel's settings menu */
@@ -267,10 +268,23 @@
   border-color: var(--accent-border);
 }
 
-/* The menu lists a dozen switches: one line each, the explanation is the tooltip. */
+.hud-toggle-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.hud-menu .menu-section:first-child {
+  font-size: 13px;
+  color: var(--text);
+}
+.hud-menu .menu-section:not(:first-child) {
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
 .hud-menu-popover .settings-toggle {
+  align-items: center;
   padding: 6px 8px;
 }
+.hud-menu-popover .settings-toggle input[type="checkbox"] { margin: 0; }
 .hud-menu-popover .settings-desc {
   display: none;
 }
