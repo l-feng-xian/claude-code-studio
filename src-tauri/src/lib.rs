@@ -1,14 +1,12 @@
 mod claude;
+mod cli_update;
+mod codex;
+mod history;
 mod fsops;
 mod git;
 mod update;
 
 use tauri::{Emitter, Manager};
-
-#[tauri::command]
-fn get_claude_info() -> serde_json::Value {
-    claude::claude_info()
-}
 
 /// 为未打包桌面应用注册 AUMID 显示名称与图标，让 Windows 通知主体显示当前应用而不是 Windows PowerShell。
 fn ensure_toast_identity() {
@@ -132,7 +130,10 @@ pub fn run() {
         })
         .manage(claude::SessionManager::new())
         .invoke_handler(tauri::generate_handler![
-            get_claude_info,
+            cli_update::get_cli_info,
+            cli_update::get_runtime_info,
+            cli_update::check_cli_update,
+            cli_update::install_cli_update,
             notify_task_done,
             fsops::load_app_state,
             fsops::save_app_state,

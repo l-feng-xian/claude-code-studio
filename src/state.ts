@@ -1,9 +1,9 @@
 import { api } from "./backend";
 import type {
-  ClaudeInfo,
+  CliInfo,
+  Provider,
   DirEntry,
   FileTab,
-  HistorySession,
   HudState,
   PersistedState,
   Project,
@@ -29,9 +29,9 @@ export interface AppState {
   sidebarMode: "projects" | "sessions";
   sessionScopePath: string | null;
   sessionManager: SessionManagerState;
-  claudeInfo: ClaudeInfo | null;
+  cliInfo: CliInfo | null;
+  updatingCli: Provider | null;
   dirCache: Map<string, DirEntry[]>;
-  historyCache: Map<string, { at: number; items: HistorySession[] }>;
   initialized: boolean;
 }
 
@@ -64,9 +64,9 @@ export const state: AppState = {
   sidebarMode: "projects",
   sessionScopePath: null,
   sessionManager: defaultSessionManager(),
-  claudeInfo: null,
+  cliInfo: null,
+  updatingCli: null,
   dirCache: new Map(),
-  historyCache: new Map(),
   initialized: false,
 };
 
@@ -79,6 +79,8 @@ export type AppEvent =
   | "sidebar"
   | "sidebar-mode"
   | "sessions-refresh"
+  | "cli-status"
+  | "session-created"
   | "session-suggestion"
   | "session-evicted"
   | "workspace"
@@ -252,6 +254,13 @@ export function peekRuntime(tabId: string): SessionRuntime | undefined {
   return runtimes.get(tabId);
 }
 
+export function isRuntimeBusy(rt: SessionRuntime): boolean {
+  if (rt.running || rt.pendingLaunch || rt.rewindWaiters.size) return true;
+  if (rt.permissions.some(p => p.state === "pending" || p.state === "submitting")) return true;
+  for (const task of rt.backgroundTasks.values()) if (task.status === "running") return true;
+  return false;
+}
+
 /** Upper bound of in-memory session runtimes (active + recently used idle ones). */
 export const MAX_SESSION_RUNTIMES = 4;
 
@@ -262,10 +271,9 @@ export const MAX_SESSION_RUNTIMES = 4;
  */
 export function evictInactiveRuntimes(activeTabId: string | null): void {
   const idle: Array<{ tabId: string; last: number }> = [];
-  for (const [tabId, rt] of [...runtimes]) {
+  for (const [tabId, rt] of runtimes) {
     if (tabId === activeTabId) continue;
-    if (rt.running) continue;
-    if (rt.permissions.some((p) => p.state === "pending" || p.state === "submitting")) continue;
+    if (isRuntimeBusy(rt)) continue;
     const meaningful = rt.steps.length > 0 || rt.processAlive || rt.historyLoading;
     if (!meaningful) {
       deleteRuntime(tabId);
@@ -378,25 +386,51 @@ export async function flushSave(): Promise<void> {
   }
 }
 
-/** Remember a Claude session id (and its project) so it stays visible in Claude Code: Sessions. */
-export function rememberManagedSession(sessionId: string | undefined | null, projectPath?: string | null): void {
-  if (!sessionId) return;
+/** A draft has a stable tab key, but no CLI history to resume yet. */
+export function managedSessionId(tab: SessionTab): string {
+  return tab.conversationId || tab.id;
+}
+
+export function rememberManagedSession(tab: SessionTab): void {
   const manager = state.sessionManager;
-  let changed = false;
-  if (projectPath) {
-    if (!manager.sessionProjects) manager.sessionProjects = {};
-    if (manager.sessionProjects[sessionId] !== projectPath) {
-      manager.sessionProjects[sessionId] = projectPath;
-      changed = true;
-    }
+  const id = managedSessionId(tab);
+  const path = projectById(tab.projectId)?.path;
+  if (path) manager.sessionProjects[id] = path;
+  if (manager.managedSessionIds && !manager.managedSessionIds.includes(id)) {
+    manager.managedSessionIds.push(id);
   }
-  if (Array.isArray(manager.managedSessionIds)) {
-    if (!manager.managedSessionIds.includes(sessionId)) {
-      manager.managedSessionIds.push(sessionId);
-      changed = true;
-    }
+}
+
+// Move draft metadata on the first CLI init, or discard it when the draft closes.
+function releaseDraft(id: string, conversationId?: string): void {
+  const manager = state.sessionManager;
+  function replace(ids: string[]): void {
+    const index = ids.indexOf(id);
+    if (index < 0) return;
+    if (conversationId && !ids.includes(conversationId)) ids[index] = conversationId;
+    else ids.splice(index, 1);
   }
-  if (changed) scheduleSave();
+  if (manager.managedSessionIds) replace(manager.managedSessionIds);
+  replace(manager.archivedIds);
+  const path = manager.sessionProjects[id];
+  if (path) {
+    for (const group of manager.groupsByScope[smScopeKey(path)] || []) replace(group.sessionIds);
+  }
+  if (conversationId && manager.titles[id]) manager.titles[conversationId] = manager.titles[id];
+  delete manager.titles[id];
+  delete manager.sessionProjects[id];
+}
+
+export function bindConversation(tab: SessionTab, conversationId: string): void {
+  if (!tab.conversationId) releaseDraft(tab.id, conversationId);
+  tab.conversationId = conversationId;
+  rememberManagedSession(tab);
+}
+
+export function removeSessionTab(id: string): void {
+  const tab = state.sessionTabs.get(id);
+  if (tab && !tab.conversationId) releaseDraft(id);
+  state.sessionTabs.delete(id);
 }
 
 /* ----------------------------- path helpers ----------------------------- */

@@ -1,6 +1,7 @@
 import { api } from "./backend";
 import { ico, fileIcon } from "./icons";
 import { getInitialPermissionMode } from "./settings";
+import { initTabReorder } from "./tabReorder";
 import { disposeSession, historyLoadedFor, loadHistory } from "./session";
 import {
   DEFAULT_TITLE,
@@ -14,6 +15,7 @@ import {
   peekRuntime,
   projectById,
   rememberManagedSession,
+  removeSessionTab,
   samePath,
   scheduleSave,
   sessionCwd,
@@ -24,12 +26,14 @@ import {
 import type { DiffTabMeta, FileTab, SessionTab, TabRef, TextBlock } from "./types";
 
 let tabsEl: HTMLElement;
+let refreshReorder: () => boolean;
 let initialized = false;
 
 export function initTabs(): void {
   if (initialized) return;
   initialized = true;
   tabsEl = document.getElementById("tabs")!;
+  refreshReorder = initTabReorder(tabsEl);
   tabsEl.addEventListener("wheel", (ev) => {
     if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
       tabsEl.scrollLeft += ev.deltaY;
@@ -54,7 +58,7 @@ export function initTabs(): void {
   on("tabs", renderTabs);
   on("session-running", renderTabs);
   on("session-permissions", renderTabs);
-  on("session-meta", renderTabs);
+  // Title and status changes already emit the events above.
   renderTabs();
 }
 
@@ -72,43 +76,49 @@ function tabTitle(ref: TabRef): string {
   return state.fileTabs.get(ref.id)?.name || "文件";
 }
 
-function tabIconHtml(ref: TabRef): string {
-  if (ref.kind === "git") return ico("branch", "tab-git-ico");
-  if (ref.kind === "file") {
-    const f = state.fileTabs.get(ref.id);
-    return fileIcon(f?.path || "", 15);
-  }
+function sessionIconClass(ref: TabRef): string {
   const rt = peekRuntime(ref.id);
   let cls = "tab-spark";
   if (rt?.permissions.some((p) => p.state === "pending")) cls += " waiting";
   else if (rt?.running) cls += " running";
   else if (rt?.error) cls += " errored";
-  return ico("spark", cls);
+  return cls;
 }
 
 export function renderTabs(): void {
   if (!tabsEl) return;
-  const frag = document.createDocumentFragment();
+  let index = 0;
+  let reveal = false;
   for (const ref of state.tabOrder) {
     if (!tabExists(ref)) continue;
     const active = state.active?.kind === ref.kind && state.active?.id === ref.id;
-    // A session tab whose task is still running cannot be closed by accident.
     const running = ref.kind === "session" && !!peekRuntime(ref.id)?.running;
+    const label = tabTitle(ref);
+    const status = ref.kind === "session" ? sessionIconClass(ref) : "";
+    const current = tabsEl.children[index++] as HTMLElement | undefined;
+    const sameTab = current?.dataset.kind === ref.kind && current.dataset.id === ref.id;
+    const cls = `tab${active ? " active" : ""}${running ? " running" : ""}`;
+    if (sameTab && current.className === cls && current.dataset.status === status &&
+        current.children[1]?.textContent === label) continue;
+    if (active || !sameTab) reveal = true;
+
     const el = document.createElement("div");
-    el.className = `tab${active ? " active" : ""}${running ? " running" : ""}`;
+    el.className = cls;
     el.dataset.kind = ref.kind;
     el.dataset.id = ref.id;
+    el.dataset.status = status;
     el.setAttribute("role", "tab");
-    el.setAttribute("aria-selected", active ? "true" : "false");
-    el.title = running ? `${tabTitle(ref)}（会话运行中）` : tabTitle(ref);
+    el.setAttribute("aria-selected", String(active));
+    el.title = running ? label + "（会话运行中）" : label;
 
     const icon = document.createElement("span");
     icon.className = "tab-icon";
-    icon.innerHTML = tabIconHtml(ref);
+    icon.innerHTML = ref.kind === "git" ? ico("branch", "tab-git-ico") :
+      ref.kind === "file" ? fileIcon(state.fileTabs.get(ref.id)?.path || "", 15) : ico("spark", status);
 
     const title = document.createElement("span");
     title.className = "tab-title";
-    title.textContent = tabTitle(ref);
+    title.textContent = label;
 
     const close = document.createElement("button");
     close.className = `tab-close${running ? " blocked" : ""}`;
@@ -132,10 +142,11 @@ export function renderTabs(): void {
         if (tab) window.dispatchEvent(new CustomEvent("ccs-open-file", { detail: { path: tab.path, newTab: true } }));
       }
     });
-    frag.appendChild(el);
+    if (current) current.replaceWith(el);
+    else tabsEl.append(el);
   }
-  tabsEl.replaceChildren(frag);
-  scrollActiveIntoView();
+  while (tabsEl.children.length > index) tabsEl.lastElementChild!.remove();
+  if (!refreshReorder() && reveal) scrollActiveIntoView();
 }
 
 function scrollActiveIntoView(): void {
@@ -156,7 +167,7 @@ export function activateTab(ref: TabRef): void {
       emit("sidebar");
       evictInactiveRuntimes(tab.id);
       const rt = getRuntime(tab.id);
-      if (!rt.historyLoaded && tab.claudeSessionId) {
+      if (!rt.historyLoaded && tab.conversationId) {
         // History is rendered asynchronously; the view shows a loading state meanwhile.
         void loadHistory(tab);
       }
@@ -175,56 +186,19 @@ export function activateTab(ref: TabRef): void {
 
 export interface OpenSessionOptions {
   title?: string;
-  claudeSessionId?: string;
+  conversationId?: string;
   activate?: boolean;
 }
 
-function findReusableEmpty(projectId: string): SessionTab | null {
-  for (const tab of state.sessionTabs.values()) {
-    if (tab.projectId !== projectId) continue;
-    if (tab.claudeSessionId) continue;
-    if (tab.draft.trim() || tab.attachments.length) continue;
-    if (tab.title !== DEFAULT_TITLE) continue;
-    if (state.sessionTabs.size === 1) return tab;
-    const rt = peekRuntime(tab.id);
-    if (rt && (rt.steps.length || rt.running || rt.historyLoading)) continue;
-    return tab;
-  }
-  return null;
-}
-
+// Each draft owns a manager entry. Opening another session must leave it accessible.
 export function newSession(
   projectId?: string,
-  opts: { reuseEmpty?: boolean; title?: string; claudeSessionId?: string; cwd?: string | null } = {},
+  opts: { title?: string; conversationId?: string; cwd?: string | null } = {},
 ): SessionTab | null {
   const pid = projectId || state.activeProjectId || state.projects[0]?.id;
   if (!pid) return null;
   const project = projectById(pid);
   if (!project) return null;
-  if (opts.reuseEmpty !== false) {
-    const reuse = findReusableEmpty(pid);
-    if (reuse) {
-      if (opts.cwd !== undefined) {
-        reuse.cwd = opts.cwd ? opts.cwd : undefined;
-        reuse.updatedAt = Date.now();
-        scheduleSave();
-      }
-      if (opts.claudeSessionId) {
-        reuse.claudeSessionId = opts.claudeSessionId;
-        rememberManagedSession(opts.claudeSessionId, projectById(pid)?.path);
-        if (opts.title) {
-          reuse.title = opts.title;
-          reuse.customTitle = true;
-        }
-        reuse.updatedAt = Date.now();
-        scheduleSave();
-        emit("tabs");
-        emit("session-meta");
-      }
-      activateTab({ kind: "session", id: reuse.id });
-      return reuse;
-    }
-  }
   const now = Date.now();
   // 新会话默认使用「应用设置 → 初始权限模式」（默认 Manual/逐次询问，与 VS Code 插件一致）。
   const mode: SessionTab["mode"] = getInitialPermissionMode();
@@ -235,7 +209,7 @@ export function newSession(
     cwd: opts.cwd ? opts.cwd : undefined,
     title: opts.title || DEFAULT_TITLE,
     customTitle: !!opts.title,
-    claudeSessionId: opts.claudeSessionId,
+    conversationId: opts.conversationId,
     bookmarked: false,
     draft: "",
     attachments: [],
@@ -247,11 +221,15 @@ export function newSession(
     createdAt: now,
     updatedAt: now,
   };
-  if (tab.claudeSessionId) rememberManagedSession(tab.claudeSessionId, project?.path);
+  rememberManagedSession(tab);
   state.sessionTabs.set(tab.id, tab);
   state.tabOrder.push({ kind: "session", id: tab.id });
   state.activeProjectId = pid;
   state.active = { kind: "session", id: tab.id };
+  if (!tab.conversationId) {
+    state.sessionScopePath = project.path;
+    emit("session-created", { path: project.path });
+  }
   evictInactiveRuntimes(tab.id);
   scheduleSave();
   emit("tabs");
@@ -268,7 +246,7 @@ export function newSession(
 export async function forkSessionTab(tab: SessionTab, cutKey?: string): Promise<SessionTab | null> {
   const rt = getRuntime(tab.id);
   if (rt.running) {
-    toast("Claude 仍在工作，请等本轮结束后再分叉或回退", "info", 2400);
+    toast("助手仍在工作，请等本轮结束后再分叉或回退", "info", 2400);
     return null;
   }
   if (rt.historyLoading) {
@@ -277,7 +255,7 @@ export async function forkSessionTab(tab: SessionTab, cutKey?: string): Promise<
   }
   const project = projectById(tab.projectId);
   if (!project) return null;
-  if (!tab.claudeSessionId) {
+  if (!tab.conversationId) {
     toast("还没有可复制或回退的对话内容（会话需至少完成一轮对话）", "info", 2600);
     return null;
   }
@@ -293,7 +271,7 @@ export async function forkSessionTab(tab: SessionTab, cutKey?: string): Promise<
   }
   const newId = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : uid();
   try {
-    await api.forkTranscript(sessionCwd(tab) || project.path, tab.claudeSessionId, newId, target);
+    await api.forkTranscript(sessionCwd(tab) || project.path, tab.conversationId, newId, target);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     toast(`无法${cutKey ? "回退" : "分叉"}会话：${msg}`, "error", 4600);
@@ -303,7 +281,7 @@ export async function forkSessionTab(tab: SessionTab, cutKey?: string): Promise<
   const title = `${baseTitle}${cutKey ? "（回退）" : "（分叉）"}`;
   const cwd = sessionCwd(tab);
   const nested = cwd && !samePath(cwd, project.path) ? cwd : null;
-  const created = newSession(tab.projectId, { reuseEmpty: false, claudeSessionId: newId, title, cwd: nested });
+  const created = newSession(tab.projectId, { conversationId: newId, title, cwd: nested });
   if (created) {
     toast(
       cutKey ? "已在新会话中回退到这条消息，原会话与后续消息保留不变" : "已分叉到新会话继续，原会话保留不变",
@@ -316,12 +294,12 @@ export async function forkSessionTab(tab: SessionTab, cutKey?: string): Promise<
 
 export function openSessionFromHistory(projectId: string, sessionId: string, title?: string): SessionTab | null {
   for (const tab of state.sessionTabs.values()) {
-    if (tab.projectId === projectId && tab.claudeSessionId === sessionId) {
+    if (tab.projectId === projectId && tab.conversationId === sessionId) {
       activateTab({ kind: "session", id: tab.id });
       return tab;
     }
   }
-  return newSession(projectId, { reuseEmpty: true, title: title || undefined, claudeSessionId: sessionId });
+  return newSession(projectId, { title: title || undefined, conversationId: sessionId });
 }
 
 export function newSessionInProject(projectId: string): void {
@@ -421,7 +399,7 @@ export async function closeTab(ref: TabRef): Promise<void> {
   const isActive = state.active?.kind === ref.kind && state.active?.id === ref.id;
   const neighbor = isActive ? neighborRef(ref) : null;
   if (ref.kind === "session") {
-    state.sessionTabs.delete(ref.id);
+    removeSessionTab(ref.id);
     state.tabOrder = state.tabOrder.filter((r) => !(r.kind === "session" && r.id === ref.id));
     await disposeSession(ref.id);
   } else if (ref.kind === "file") {
@@ -437,7 +415,7 @@ export async function closeTab(ref: TabRef): Promise<void> {
         const tab = state.sessionTabs.get(neighbor.id);
         if (tab) {
           state.activeProjectId = tab.projectId;
-          if (!historyLoadedFor(tab) && tab.claudeSessionId) void loadHistory(tab);
+          if (!historyLoadedFor(tab) && tab.conversationId) void loadHistory(tab);
         }
       } else if (neighbor.kind === "file") {
         const f = state.fileTabs.get(neighbor.id);

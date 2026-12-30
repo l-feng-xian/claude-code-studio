@@ -273,7 +273,7 @@ function noteDailyCost(tab: SessionTab, total: number): number {
       ledger = { date: today, sessions: {} };
     }
     const sessions = ledger.sessions as Record<string, { baseline: number; total: number; ts: number }>;
-    const key = tab.claudeSessionId || tab.id;
+    const key = tab.conversationId || tab.id;
     const prev = sessions[key];
     if (!prev) {
       sessions[key] = { baseline: total, total, ts: now };
@@ -622,12 +622,13 @@ function envRow(tab: SessionTab, rt: SessionRuntime): HTMLElement | null {
 let root: HTMLElement | null = null;
 let inited = false;
 let lastSig = "";
+let hudSettings: HudSettings | undefined;
 let raf = 0;
 let tickTimer: number | undefined;
 let runningTabId: string | null = null;
 
 function schedule(): void {
-  if (!root || raf) return;
+  if (!root || raf || document.hidden) return;
   raf = requestAnimationFrame(() => {
     raf = 0;
     render();
@@ -800,7 +801,7 @@ function hide(): void {
 function render(): void {
   if (!root) return;
   const tab = activeSessionTab();
-  const s = getHudSettings();
+  const s = hudSettings ??= getHudSettings();
   if (!tab || state.active?.kind !== "session" || !s.enabled) {
     hide();
     return;
@@ -920,6 +921,10 @@ export function initHud(): void {
   inited = true;
   root = document.getElementById("hud");
   if (!root) return;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopTick();
+    else schedule();
+  });
   on("active", schedule);
   on("tabs", schedule);
   on("session-meta", schedule);
@@ -929,7 +934,10 @@ export function initHud(): void {
   window.addEventListener("resize", schedule);
   window.addEventListener("ccs-setting-changed", (ev) => {
     const key = (ev as CustomEvent).detail?.key;
-    if (typeof key === "string" && key.startsWith("hud.")) schedule();
+    if (typeof key === "string" && key.startsWith("hud.")) {
+      hudSettings = undefined;
+      schedule();
+    }
   });
   schedule();
 }

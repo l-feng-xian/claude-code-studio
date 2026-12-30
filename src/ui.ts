@@ -118,7 +118,7 @@ export function openPopover(anchor: HTMLElement, content: HTMLElement, opts: Pop
   };
   const onResize = () => closePopover();
   // Defer so the opening click does not immediately close the popover.
-  window.setTimeout(() => {
+  const listenTimer = window.setTimeout(() => {
     document.addEventListener("pointerdown", onPointerDown, true);
   }, 0);
   document.addEventListener("keydown", onKey, true);
@@ -126,6 +126,7 @@ export function openPopover(anchor: HTMLElement, content: HTMLElement, opts: Pop
   window.addEventListener("blur", onResize);
 
   const cleanup = () => {
+    window.clearTimeout(listenTimer);
     document.removeEventListener("pointerdown", onPointerDown, true);
     document.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", onResize);

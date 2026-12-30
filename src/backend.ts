@@ -4,7 +4,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { TEXT_FILE_EXTS } from "./util";
 import type {
-  ClaudeInfo,
+  CliInfo,
+  Provider,
   GitRepoConfig,
   DirEntry,
   FilePreviewData,
@@ -30,6 +31,14 @@ export interface SessionEvent {
   code?: number | null;
   signal?: string | null;
   stderrTail?: string[];
+}
+
+export type RuntimeTool = "node" | "npm" | "git" | "gitBash";
+
+export interface CliUpdate {
+  local: CliInfo;
+  latest: string;
+  available: boolean;
 }
 
 export interface UpdateAsset {
@@ -68,6 +77,11 @@ export interface UpdatePullResult {
 }
 
 export interface PrepareConfig {
+  provider: Provider;
+  project: string;
+  title: string;
+  conversationId?: string;
+  handoff?: string;
   tabId: string;
   cwd: string;
   mode: PermissionMode | string;
@@ -79,7 +93,15 @@ export interface PrepareConfig {
 }
 
 export const api = {
-  claudeInfo: () => invoke<ClaudeInfo>("get_claude_info"),
+  runtimeInfo: (tool: RuntimeTool) => invoke<CliInfo | null>("get_runtime_info", { tool }),
+  cliInfo: (provider: Provider) => invoke<CliInfo>("get_cli_info", { provider }),
+  checkCliUpdate: (provider: Provider) => invoke<CliUpdate>("check_cli_update", { provider }),
+  installCliUpdate: (provider: Provider, checked: CliUpdate) => invoke<CliUpdate>("install_cli_update", {
+    provider,
+    expectedPath: checked.local.path,
+    expectedCurrent: checked.local.version,
+    expectedLatest: checked.latest,
+  }),
   loadState: () => invoke<PersistedState | null>("load_app_state"),
   saveState: (state: PersistedState) => invoke<void>("save_app_state", { state }),
   defaultProjectDir: () => invoke<string | null>("default_project_dir"),
@@ -90,7 +112,7 @@ export const api = {
   importVscodeSessions: () => invoke<VscodeImportResult>("import_vscode_sessions"),
   scanClaudeSessions: () => invoke<ScanSessionsResult>("scan_claude_sessions"),
   loadSession: (projectPath: string, sessionId: string) =>
-    invoke<{ sessionId: string; events: any[]; total: number; truncated: boolean }>("load_session", { projectPath, sessionId }),
+    invoke<{ sessionId: string; hasClaude?: boolean; cwd?: string; events: any[]; total: number; truncated: boolean }>("load_session", { projectPath, sessionId }),
   readPreview: (path: string, maxBytes?: number) =>
     invoke<FilePreviewData>("read_file_preview", { path, maxBytes: maxBytes ?? null }),
   /** Raw bytes of an image / PDF / audio / video file (binary IPC, no base64). */

@@ -1,3 +1,4 @@
+import { providerLabel } from "./settings";
 import { api } from "./backend";
 import { fileIcon, ico } from "./icons";
 import { newSession } from "./tabs";
@@ -12,6 +13,7 @@ import {
   on,
   peekRuntime,
   projectById,
+  removeSessionTab,
   runtimes,
   samePath,
   scheduleSave,
@@ -20,7 +22,7 @@ import {
   toForward,
   toast,
 } from "./state";
-import type { ClaudeInfo, DirEntry, Project, TabRef } from "./types";
+import type { CliInfo, DirEntry, Project, TabRef } from "./types";
 import { confirmDialog, copyText, openMenuAt, openPopover, promptTextDialog } from "./ui";
 import { handleSidebarMode } from "./sessions";
 import { openGitGraph } from "./gitgraph";
@@ -58,13 +60,6 @@ export function initSidebar(): void {
   tabProjects?.addEventListener("click", () => setSidebarMode("projects"));
   tabSessions?.addEventListener("click", () => setSidebarMode("sessions"));
   on("sidebar-mode", () => applySidebarMode());
-
-  document.getElementById("cli-status")?.addEventListener("click", () => {
-    const info = state.claudeInfo;
-    if (!info) return;
-    if (!info.found) toast(info.error || "未找到 Claude Code CLI", "error", 6000);
-    else toast(`Claude Code ${info.version}\n${info.path}`, "info", 3800);
-  });
 
   initResizer();
 
@@ -150,16 +145,17 @@ export function applySidebarMode(): void {
   handleSidebarMode(state.sidebarMode);
 }
 
-export function setCliStatus(info: ClaudeInfo): void {
-  state.claudeInfo = info;
+export function setCliStatus(info: CliInfo): void {
+  state.cliInfo = info;
   const wrap = document.getElementById("cli-status");
   const text = document.getElementById("cli-status-text");
   if (!wrap || !text) return;
   wrap.classList.toggle("ok", info.found);
   wrap.classList.toggle("err", !info.found);
-  const cleanVersion = (info.version || "").replace(/\s*\(Claude Code\)\s*/i, "").trim();
-  text.textContent = info.found ? `Claude Code ${cleanVersion || "CLI"}` : "未找到 Claude Code";
-  wrap.title = info.found ? `${info.path}\n点击查看详情` : info.error || "未找到 Claude Code CLI";
+  const cleanVersion = (info.version || "").replace(/^codex-cli\s+/i, "").replace(/\s*\(Claude Code\)\s*/i, "").trim();
+  text.textContent = info.found ? `${providerLabel()} ${cleanVersion || "CLI"}`
+    : info.path || info.probeFailed ? providerLabel() + " 不可用" : "未找到 " + providerLabel();
+  wrap.title = (info.found ? info.path : info.error || "未找到 " + providerLabel() + " CLI") + "\n点击检查运行环境";
 }
 
 /* ----------------------------- layout ----------------------------- */
@@ -567,7 +563,7 @@ export async function removeProject(project: Project): Promise<void> {
   const doomedFiles = [...state.fileTabs.values()]
     .filter((f) => f.projectId === project.id || isPathInside(project.path, f.path))
     .map((f) => f.id);
-  for (const id of doomedSessions) state.sessionTabs.delete(id);
+  for (const id of doomedSessions) removeSessionTab(id);
   for (const id of doomedFiles) state.fileTabs.delete(id);
   state.tabOrder = state.tabOrder.filter((r) => !(r.kind === "session" ? doomedSessions.includes(r.id) : doomedFiles.includes(r.id)));
   for (const id of doomedSessions) {
@@ -592,7 +588,7 @@ export async function removeProject(project: Project): Promise<void> {
   }
   if (state.active?.kind === "session") {
     const tab = state.sessionTabs.get(state.active.id);
-    if (tab && tab.claudeSessionId && !peekRuntime(tab.id)?.historyLoaded) {
+    if (tab && tab.conversationId && !peekRuntime(tab.id)?.historyLoaded) {
       void loadHistory(tab);
     }
   }

@@ -1,10 +1,12 @@
+use crate::codex::{Codex, Transport};
+use crate::history::History;
 use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,20 +21,20 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug)]
-enum ClaudeLaunch {
+pub(crate) enum CliLaunch {
     Direct(PathBuf),
     Cmd(PathBuf),
 }
 
-impl ClaudeLaunch {
-    fn command(&self) -> Command {
+impl CliLaunch {
+    pub(crate) fn command(&self) -> Command {
         match self {
-            ClaudeLaunch::Direct(p) => {
+            CliLaunch::Direct(p) => {
                 let mut c = Command::new(p);
                 hide_console(&mut c);
                 c
             }
-            ClaudeLaunch::Cmd(p) => {
+            CliLaunch::Cmd(p) => {
                 #[cfg(windows)]
                 {
                     let mut c = Command::new("cmd.exe");
@@ -47,15 +49,15 @@ impl ClaudeLaunch {
             }
         }
     }
-    fn path_string(&self) -> String {
+    pub(crate) fn path_string(&self) -> String {
         match self {
-            ClaudeLaunch::Direct(p) => p.to_string_lossy().to_string(),
-            ClaudeLaunch::Cmd(p) => p.to_string_lossy().to_string(),
+            CliLaunch::Direct(p) => p.to_string_lossy().to_string(),
+            CliLaunch::Cmd(p) => p.to_string_lossy().to_string(),
         }
     }
 }
 
-fn hide_console(cmd: &mut Command) {
+pub(crate) fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -66,18 +68,45 @@ fn hide_console(cmd: &mut Command) {
     }
 }
 
-fn normalize_candidate(p: &Path) -> Option<ClaudeLaunch> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Claude,
+    Codex,
+}
+
+fn normalize_candidate(p: &Path, provider: Provider) -> Option<CliLaunch> {
     if !p.exists() {
         return None;
     }
     let s = p.to_string_lossy().to_lowercase();
     if s.ends_with(".exe") {
         if p.is_file() {
-            return Some(ClaudeLaunch::Direct(p.to_path_buf()));
+            return Some(CliLaunch::Direct(p.to_path_buf()));
         }
         return None;
     }
     if s.ends_with(".cmd") || s.ends_with(".bat") {
+        if provider == Provider::Codex {
+            // npm installs the native binary under its platform-specific dependency.
+            #[cfg(windows)]
+            if let Some(dir) = p.parent() {
+                let (pkg, arch) = if cfg!(target_arch = "aarch64") {
+                    ("arm64", "aarch64")
+                } else {
+                    ("x64", "x86_64")
+                };
+                let root = dir.join(format!("node_modules/@openai/codex/node_modules/@openai/codex-win32-{pkg}/vendor/{arch}-pc-windows-msvc"));
+                for rel in ["bin/codex.exe", "codex/codex.exe"] {
+                    let exe = root.join(rel);
+                    if exe.is_file() {
+                        return Some(CliLaunch::Direct(exe));
+                    }
+                }
+            }
+            return Some(CliLaunch::Cmd(p.to_path_buf()));
+        }
         // Prefer the native executable shipped beside the npm launcher.
         if let Some(dir) = p.parent() {
             let candidates = [
@@ -95,37 +124,46 @@ fn normalize_candidate(p: &Path) -> Option<ClaudeLaunch> {
             ];
             for exe in candidates {
                 if exe.is_file() {
-                    return Some(ClaudeLaunch::Direct(exe));
+                    return Some(CliLaunch::Direct(exe));
                 }
             }
         }
-        return Some(ClaudeLaunch::Cmd(p.to_path_buf()));
+        return Some(CliLaunch::Cmd(p.to_path_buf()));
     }
     #[cfg(windows)]
     {
         let exe = p.with_extension("exe");
         if exe.is_file() {
-            return Some(ClaudeLaunch::Direct(exe));
+            return Some(CliLaunch::Direct(exe));
         }
     }
     if p.is_file() {
-        return Some(ClaudeLaunch::Direct(p.to_path_buf()));
+        return Some(CliLaunch::Direct(p.to_path_buf()));
     }
     // A directory can be passed via CCS_CLAUDE_PATH: look inside it.
     if p.is_dir() {
-        for name in ["claude.exe", "claude.cmd", "claude"] {
+        for name in if provider == Provider::Codex {
+            ["codex.exe", "codex.cmd", "codex"]
+        } else {
+            ["claude.exe", "claude.cmd", "claude"]
+        } {
             let inner = p.join(name);
             if inner.is_file() {
-                return normalize_candidate(&inner);
+                return normalize_candidate(&inner, provider);
             }
         }
     }
     None
 }
 
-fn resolve_claude() -> Result<ClaudeLaunch, String> {
+pub(crate) fn resolve_cli(provider: Provider) -> Result<CliLaunch, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for var in ["CCS_CLAUDE_PATH", "CLAUDE_CODE_PATH"] {
+    let codex = provider == Provider::Codex;
+    for var in if codex {
+        ["CCS_CODEX_PATH", "CODEX_CLI_PATH"]
+    } else {
+        ["CCS_CLAUDE_PATH", "CLAUDE_CODE_PATH"]
+    } {
         if let Ok(v) = env::var(var) {
             let v = v.trim();
             if !v.is_empty() {
@@ -136,7 +174,11 @@ fn resolve_claude() -> Result<ClaudeLaunch, String> {
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
             #[cfg(windows)]
-            for name in ["claude.exe", "claude.cmd", "claude.bat", "claude"] {
+            for name in if codex {
+                ["codex.exe", "codex.cmd", "codex.bat", "codex"]
+            } else {
+                ["claude.exe", "claude.cmd", "claude.bat", "claude"]
+            } {
                 let p = dir.join(name);
                 if p.is_file() {
                     candidates.push(p);
@@ -144,12 +186,26 @@ fn resolve_claude() -> Result<ClaudeLaunch, String> {
             }
             #[cfg(not(windows))]
             {
-                let p = dir.join("claude");
+                let p = dir.join(if codex { "codex" } else { "claude" });
                 if p.is_file() {
                     candidates.push(p);
                 }
             }
         }
+    }
+    if codex {
+        if let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+            let home = PathBuf::from(home);
+            for rel in [
+                ".local/bin/codex",
+                ".npm-global/bin/codex",
+                "AppData/Roaming/npm/codex.cmd",
+            ] {
+                candidates.push(home.join(rel));
+            }
+        }
+        return candidates.iter().find_map(|p| normalize_candidate(p, provider))
+            .ok_or_else(|| "未找到 Codex CLI。请运行 npm install -g @openai/codex 和 codex login，或设置 CCS_CODEX_PATH。".into());
     }
     #[cfg(windows)]
     {
@@ -190,48 +246,11 @@ fn resolve_claude() -> Result<ClaudeLaunch, String> {
         }
     }
     for c in candidates {
-        if let Some(launch) = normalize_candidate(&c) {
+        if let Some(launch) = normalize_candidate(&c, provider) {
             return Ok(launch);
         }
     }
     Err("未找到 Claude Code CLI。请先安装并登录：npm install -g @anthropic-ai/claude-code && claude auth login，或设置环境变量 CCS_CLAUDE_PATH 指向 claude 可执行文件。".to_string())
-}
-
-pub fn claude_info() -> Value {
-    match resolve_claude() {
-        Ok(launch) => {
-            let mut cmd = launch.command();
-            cmd.arg("--version").stdin(Stdio::null());
-            match cmd.output() {
-                Ok(out) => {
-                    let version = String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    json!({
-                        "found": true,
-                        "path": launch.path_string(),
-                        "version": version,
-                        "error": Value::Null
-                    })
-                }
-                Err(e) => json!({
-                    "found": false,
-                    "path": launch.path_string(),
-                    "version": "",
-                    "error": format!("运行 claude --version 失败：{e}")
-                }),
-            }
-        }
-        Err(e) => json!({
-            "found": false,
-            "path": "",
-            "version": "",
-            "error": e
-        }),
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,6 +261,12 @@ pub fn claude_info() -> Value {
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {
     pub tab_id: String,
+    #[serde(default)]
+    pub provider: Provider,
+    pub project: Option<String>,
+    pub title: Option<String>,
+    pub conversation_id: Option<String>,
+    pub handoff: Option<String>,
     pub cwd: String,
     #[serde(default)]
     pub mode: String,
@@ -257,21 +282,25 @@ pub struct SessionConfig {
 }
 
 struct SessionHandle {
+    codex: Option<Mutex<Codex>>,
     gen: u64,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
 }
 
-impl SessionHandle {
+impl Transport for SessionHandle {
     fn write_json(&self, value: &Value) -> Result<(), String> {
         let mut line = serde_json::to_string(value).map_err(|e| e.to_string())?;
         line.push('\n');
-        let mut guard = self.stdin.lock().map_err(|_| "stdin lock poisoned".to_string())?;
-        let stdin = guard.as_mut().ok_or_else(|| "Claude 进程已结束".to_string())?;
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| "stdin lock poisoned".to_string())?;
+        let stdin = guard.as_mut().ok_or_else(|| "CLI 进程已结束".to_string())?;
         stdin
             .write_all(line.as_bytes())
             .and_then(|_| stdin.flush())
-            .map_err(|e| format!("写入 Claude 进程失败：{e}"))
+            .map_err(|e| format!("写入 CLI 进程失败：{e}"))
     }
 }
 
@@ -279,9 +308,40 @@ pub struct ManagerInner {
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
     configs: Mutex<HashMap<String, SessionConfig>>,
     next_gen: AtomicU64,
+    cli_access: [RwLock<()>; 2],
 }
 
 pub struct SessionManager(pub Arc<ManagerInner>);
+
+impl ManagerInner {
+    // Block new launches of this CLI while files are being replaced. Never kill
+    // active sessions here: the UI explicitly sleeps only verified idle tabs.
+    pub(crate) fn for_update<T>(
+        &self,
+        provider: Provider,
+        install: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self.cli_access[provider as usize]
+            .try_write()
+            .map_err(|_| "该助手正在使用或更新中")?;
+        if self
+            .sessions
+            .lock()
+            .map_err(|e| e.to_string())?
+            .values()
+            .any(|h| h.codex.is_some() == (provider == Provider::Codex))
+        {
+            return Err("该助手仍有进程在运行，请等待任务结束后重试".into());
+        }
+        install()
+    }
+
+    fn is_current(&self, tab_id: &str, gen: u64) -> bool {
+        self.sessions
+            .lock()
+            .is_ok_and(|sessions| sessions.get(tab_id).is_some_and(|h| h.gen == gen))
+    }
+}
 
 impl SessionManager {
     pub fn new() -> Self {
@@ -289,6 +349,7 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             configs: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
+            cli_access: Default::default(),
         }))
     }
 
@@ -315,7 +376,7 @@ fn kill_handle(handle: &SessionHandle) {
     }
 }
 
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let pid = child.id().to_string();
@@ -331,6 +392,9 @@ fn kill_tree(child: &mut Child) {
 }
 
 fn build_args(cfg: &SessionConfig) -> Vec<String> {
+    if cfg.provider == Provider::Codex {
+        return vec!["app-server".into()];
+    }
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--input-format".into(),
@@ -380,6 +444,8 @@ fn build_args(cfg: &SessionConfig) -> Vec<String> {
         if cfg.fork {
             args.push("--fork-session".into());
         }
+    } else if let Some(id) = &cfg.conversation_id {
+        args.extend(["--session-id".into(), id.clone()]);
     }
     args
 }
@@ -404,7 +470,12 @@ fn spawn_process(
     inner: &Arc<ManagerInner>,
     cfg: &SessionConfig,
 ) -> Result<Arc<SessionHandle>, String> {
-    let launch = resolve_claude()?;
+    let launch = resolve_cli(cfg.provider)?;
+    let codex = if cfg.provider == Provider::Codex {
+        Some(Mutex::new(Codex::new(History::open(app)?, cfg)?))
+    } else {
+        None
+    };
     let cwd = Path::new(&cfg.cwd);
     if !cwd.is_dir() {
         return Err(format!("项目目录不存在：{}", cfg.cwd));
@@ -412,28 +483,41 @@ fn spawn_process(
     let args = build_args(cfg);
     let mut cmd = launch.command();
     // The SDK enables file checkpoints with this variable; they are what `rewind_files` restores.
-    cmd.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true");
+    if codex.is_none() {
+        cmd.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true");
+    }
     cmd.args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 Claude Code 进程失败：{e}"))?;
-    let stdin = child.stdin.take().ok_or_else(|| "无法获取 stdin".to_string())?;
-    let stdout = child.stdout.take().ok_or_else(|| "无法获取 stdout".to_string())?;
-    let stderr = child.stderr.take().ok_or_else(|| "无法获取 stderr".to_string())?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 进程失败：{e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法获取 stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法获取 stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法获取 stderr".to_string())?;
 
     let gen = inner.next_gen.fetch_add(1, Ordering::SeqCst);
     let handle = Arc::new(SessionHandle {
         gen,
+        codex,
         stdin: Mutex::new(Some(stdin)),
         child: Mutex::new(Some(child)),
     });
 
     {
-        let mut map = inner.sessions.lock().map_err(|_| "sessions lock poisoned".to_string())?;
+        let mut map = inner
+            .sessions
+            .lock()
+            .map_err(|_| "sessions lock poisoned".to_string())?;
         if let Some(old) = map.insert(cfg.tab_id.clone(), handle.clone()) {
             kill_handle(&old);
         }
@@ -445,6 +529,7 @@ fn spawn_process(
     // stdout reader
     {
         let tx = tx.clone();
+        let handle = handle.clone();
         thread::Builder::new()
             .name(format!("ccs-out-{tab_id}"))
             .spawn(move || {
@@ -460,7 +545,14 @@ fn spawn_process(
                                 continue;
                             }
                             if let Ok(v) = serde_json::from_slice::<Value>(slice) {
-                                if tx.send(v).is_err() {
+                                if let Some(bridge) = &handle.codex {
+                                    let result = bridge.lock().unwrap().receive(handle.as_ref(), v, &tx);
+                                    if let Err(error) = result {
+                                        let _ = tx.send(json!({"type":"result","subtype":"error","is_error":true,"result":error}));
+                                        kill_handle(&handle);
+                                        break;
+                                    }
+                                } else if tx.send(v).is_err() {
                                     break;
                                 }
                             }
@@ -478,6 +570,7 @@ fn spawn_process(
         let app = app.clone();
         let tab_id = tab_id.clone();
         let tail = stderr_tail.clone();
+        let inner = inner.clone();
         thread::Builder::new()
             .name(format!("ccs-err-{tab_id}"))
             .spawn(move || {
@@ -493,6 +586,9 @@ fn spawn_process(
                             let drop = t.len() - 20;
                             t.drain(0..drop);
                         }
+                    }
+                    if !inner.is_current(&tab_id, gen) {
+                        continue;
                     }
                     emit_event(
                         &app,
@@ -516,7 +612,7 @@ fn spawn_process(
                 let mut batch: Vec<Value> = Vec::new();
                 let mut last_flush = Instant::now();
                 let flush_now = |batch: &mut Vec<Value>, last_flush: &mut Instant| {
-                    flush_batch(&app, &tab_id, batch);
+                    if inner.is_current(&tab_id, gen) { flush_batch(&app, &tab_id, batch); } else { batch.clear(); }
                     *last_flush = Instant::now();
                 };
                 loop {
@@ -527,6 +623,10 @@ fn spawn_process(
                     };
                     match rx.recv_timeout(timeout) {
                         Ok(v) => {
+                            if !inner.is_current(&tab_id, gen) {
+                                batch.clear();
+                                continue;
+                            }
                             let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
                             if ty == "stream_event" {
                                 // Coalesce tiny deltas to cut IPC wakeups dramatically.
@@ -540,7 +640,7 @@ fn spawn_process(
                             }
                             flush_now(&mut batch, &mut last_flush);
 
-                            if ty == "system"
+                            if handle.codex.is_none() && ty == "system"
                                 && v.get("subtype").and_then(Value::as_str) == Some("init")
                             {
                                 if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
@@ -653,9 +753,8 @@ fn spawn_process(
                             .get(&tab_id)
                             .map(|h| h.gen == gen)
                             .unwrap_or(false);
-                        if same {
-                            map.remove(&tab_id);
-                        }
+                        if !same { return; }
+                        map.remove(&tab_id);
                     }
                 }
                 let tail = stderr_tail
@@ -684,7 +783,29 @@ fn spawn_process(
 /* ------------------------------------------------------------------ */
 
 #[tauri::command]
-pub fn session_prepare(state: tauri::State<'_, SessionManager>, config: SessionConfig) -> Result<(), String> {
+pub fn session_prepare(
+    state: tauri::State<'_, SessionManager>,
+    config: SessionConfig,
+) -> Result<(), String> {
+    if let Some(id) = &config.conversation_id {
+        if !valid_message_uuid(id) {
+            return Err("无效的会话 ID".into());
+        }
+    }
+    let old = {
+        let mut sessions = state.0.sessions.lock().map_err(|e| e.to_string())?;
+        if sessions
+            .get(&config.tab_id)
+            .is_some_and(|h| h.codex.is_some() != (config.provider == Provider::Codex))
+        {
+            sessions.remove(&config.tab_id)
+        } else {
+            None
+        }
+    };
+    if let Some(h) = old {
+        kill_handle(&h);
+    }
     let mut configs = state
         .0
         .configs
@@ -697,7 +818,9 @@ pub fn session_prepare(state: tauri::State<'_, SessionManager>, config: SessionC
 /// Shape check for a client-chosen message id; it only ever travels back to the same CLI.
 fn valid_message_uuid(s: &str) -> bool {
     let n = s.len();
-    (1..=64).contains(&n) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    (1..=64).contains(&n)
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 #[tauri::command]
@@ -709,27 +832,34 @@ pub fn session_send(
     uuid: Option<String>,
 ) -> Result<(), String> {
     let inner = state.0.clone();
-    let handle = {
-        let existing = inner
-            .sessions
-            .lock()
-            .map_err(|_| "sessions lock poisoned".to_string())?
-            .get(&tab_id)
-            .cloned();
-        match existing {
-            Some(h) => h,
-            None => {
-                let cfg = inner
-                    .configs
-                    .lock()
-                    .map_err(|_| "configs lock poisoned".to_string())?
-                    .get(&tab_id)
-                    .cloned()
-                    .ok_or_else(|| "会话尚未准备好，请重试".to_string())?;
-                spawn_process(&app, &inner, &cfg)?
-            }
-        }
+    let mut cfg = {
+        let mut configs = inner.configs.lock().map_err(|e| e.to_string())?;
+        let config = configs.get_mut(&tab_id).ok_or("会话尚未准备好，请重试")?;
+        let cfg = config.clone();
+        // Only the first send after prepare may carry context from another CLI.
+        config.handoff = None;
+        cfg
     };
+    let _guard = inner.cli_access[cfg.provider as usize]
+        .try_read()
+        .map_err(|_| "该助手正在更新，请稍后重试")?;
+    let existing = inner
+        .sessions
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(&tab_id)
+        .cloned();
+    let handle = match existing {
+        Some(h) => h,
+        None => spawn_process(&app, &inner, &cfg)?,
+    };
+    if let Some(bridge) = &handle.codex {
+        return bridge.lock().unwrap().send(handle.as_ref(), content, uuid);
+    }
+    let mut content = content;
+    if let Some(history) = cfg.handoff.take() {
+        content.insert(0, json!({"type":"text","text":history}));
+    }
     let mut line = json!({
         "type": "user",
         "message": { "role": "user", "content": content },
@@ -738,7 +868,11 @@ pub fn session_send(
     });
     // The CLI reports a message's pickup under this id (command_lifecycle command_uuid,
     // replayed user message uuid), so the app can tell "queued" from "taken by Claude".
-    if let Some(id) = uuid.as_deref().map(str::trim).filter(|s| valid_message_uuid(s)) {
+    if let Some(id) = uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| valid_message_uuid(s))
+    {
         line["uuid"] = json!(id);
     }
     handle.write_json(&line)
@@ -759,7 +893,10 @@ pub fn session_stop(state: tauri::State<'_, SessionManager>, tab_id: String) -> 
 }
 
 #[tauri::command]
-pub fn session_interrupt(state: tauri::State<'_, SessionManager>, tab_id: String) -> Result<(), String> {
+pub fn session_interrupt(
+    state: tauri::State<'_, SessionManager>,
+    tab_id: String,
+) -> Result<(), String> {
     let handle = state
         .0
         .sessions
@@ -768,6 +905,9 @@ pub fn session_interrupt(state: tauri::State<'_, SessionManager>, tab_id: String
         .get(&tab_id)
         .cloned()
         .ok_or_else(|| "会话未在运行".to_string())?;
+    if let Some(bridge) = &handle.codex {
+        return bridge.lock().unwrap().interrupt(handle.as_ref());
+    }
     let req_id = format!("int-{}", state.0.next_gen.fetch_add(1, Ordering::SeqCst));
     handle.write_json(&json!({
         "type": "control_request",
@@ -801,12 +941,20 @@ pub fn session_set_mode(
         .get(&tab_id)
         .cloned();
     if let Some(h) = handle {
+        if h.codex.is_some() {
+            return Ok(String::new());
+        }
         // The frontend picks the request id so it can register the pending request before the
         // write (the CLI may answer before the command's own reply reaches the webview).
         let req_id = request_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("mode-{}", state.0.next_gen.fetch_add(1, Ordering::SeqCst)));
         h.write_json(&json!({
@@ -845,6 +993,9 @@ pub fn session_set_model(
         .get(&tab_id)
         .cloned();
     if let Some(h) = handle {
+        if h.codex.is_some() {
+            return Ok(());
+        }
         let req_id = format!("model-{}", state.0.next_gen.fetch_add(1, Ordering::SeqCst));
         h.write_json(&json!({
             "type": "control_request",
@@ -869,7 +1020,14 @@ pub fn session_respond_permission(
         .map_err(|_| "sessions lock poisoned".to_string())?
         .get(&tab_id)
         .cloned()
-        .ok_or_else(|| "Claude 进程已结束，无法提交授权结果".to_string())?;
+        .ok_or_else(|| "CLI 进程已结束，无法提交授权结果".to_string())?;
+    if let Some(bridge) = &handle.codex {
+        return bridge.lock().unwrap().approve(
+            handle.as_ref(),
+            &request_id,
+            response["behavior"] == "allow",
+        );
+    }
     handle.write_json(&json!({
         "type": "control_response",
         "response": {
@@ -892,7 +1050,12 @@ pub fn session_rewind_files(
 ) -> Result<(), String> {
     let rid = request_id.trim();
     let uid = user_message_id.trim();
-    if rid.is_empty() || rid.len() > 64 || !rid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if rid.is_empty()
+        || rid.len() > 64
+        || !rid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err("无效的请求 ID".to_string());
     }
     if uid.is_empty() || uid.len() > 80 {
@@ -905,7 +1068,10 @@ pub fn session_rewind_files(
         .map_err(|_| "sessions lock poisoned".to_string())?
         .get(&tab_id)
         .cloned()
-        .ok_or_else(|| "Claude 进程未在运行，无法回退文件（请先发送一条消息）".to_string())?;
+        .ok_or_else(|| "CLI 进程未在运行，无法回退文件（请先发送一条消息）".to_string())?;
+    if handle.codex.is_some() {
+        return Err("Codex 不支持 Claude 文件检查点".into());
+    }
     handle.write_json(&json!({
         "type": "control_request",
         "request_id": rid,

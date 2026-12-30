@@ -31,7 +31,7 @@
                 <span>项目</span>
                 <span class="sidebar-count" id="project-count"></span>
               </button>
-              <button id="sb-tab-sessions" class="sb-tab" role="tab" title="Claude Code: Sessions" aria-selected="false">
+              <button id="sb-tab-sessions" class="sb-tab" role="tab" title="会话管理" aria-selected="false">
                 <span class="sb-tab-ico" id="sb-ico-sessions"></span>
                 <span>会话</span>
               </button>
@@ -44,11 +44,11 @@
           <div id="project-list" class="scroll"></div>
           <div id="sessions-view" class="scroll" hidden></div>
           <div id="sidebar-foot">
-            <div id="cli-status" class="cli-status" title="Claude Code CLI">
+            <button type="button" id="cli-status" class="cli-status" title="检查本机运行环境" aria-label="检查本机运行环境">
               <span class="status-dot"></span>
-              <span id="cli-status-text">正在检测 Claude Code…</span>
-            </div>
-            <button id="btn-app-settings" class="icon-btn" title="应用设置（通知 / 阅读 / 初始权限模式）" aria-label="应用设置"></button>
+              <span id="cli-status-text">正在检测 CLI…</span>
+            </button>
+            <button id="btn-app-settings" class="icon-btn" title="应用设置（编程助手 / 环境检查 / 版本与更新 / 界面与通知）" aria-label="应用设置"></button>
             <button id="btn-theme" class="icon-btn" title="切换深色 / 浅色主题" aria-label="切换主题"></button>
           </div>
         </aside>
@@ -68,12 +68,12 @@
                 <input id="chat-font-slider" type="range" min="85" max="140" step="5" value="100" aria-label="会话文字大小">
                 <span id="chat-font-value" class="sh-font-val">100%</span>
               </label>
-              <div id="diff-stats" class="diff-stats" role="button" tabindex="0" title="当前会话中 Claude 累计修改的代码行数（点击查看本次会话改动）">
+              <div id="diff-stats" class="diff-stats" role="button" tabindex="0" title="当前会话中 助手累计修改的代码行数（点击查看本次会话改动）">
                 <span class="diff-add" id="diff-add"></span>
                 <span class="diff-del" id="diff-del"></span>
               </div>
               <button id="btn-refs" class="icon-btn hdr-btn refs-btn" title="查看 Agent 引用了哪些上下文、文件、技能、子代理与 MCP 工具" aria-label="查看 Agent 引用"><span class="refs-count" id="refs-count"></span></button>
-              <button id="btn-tasks" class="icon-btn hdr-btn count-btn" title="后台任务：查看 Claude 在后台运行的命令与子代理" aria-label="后台任务"><span class="hdr-count" id="tasks-count"></span></button>
+              <button id="btn-tasks" class="icon-btn hdr-btn count-btn" title="后台任务：查看助手在后台运行的命令与子代理" aria-label="后台任务"><span class="hdr-count" id="tasks-count"></span></button>
               <button id="btn-bookmarks" class="icon-btn hdr-btn count-btn" title="回复书签：收藏的回复" aria-label="回复书签"><span class="hdr-count" id="bookmarks-count"></span></button>
               <button id="btn-fork" class="icon-btn hdr-btn" title="分叉会话：把当前对话复制到新会话继续，原会话保持不变" aria-label="分叉会话"></button>
               <button id="btn-bookmark" class="icon-btn hdr-btn" title="收藏此会话" aria-label="收藏"></button>
@@ -95,7 +95,7 @@
                   <div id="attachment-row" class="attachment-row" hidden></div>
                   <div class="composer-input-wrap">
                     <div id="prediction-ghost" class="prediction-ghost" hidden><span class="prediction-text" id="prediction-text"></span><kbd class="prediction-key">Tab</kbd></div>
-                    <textarea id="composer-input" rows="1" spellcheck="false" autocomplete="off" placeholder="给 Claude 分配任务…  (/ 命令 · @ 文件 · Enter 发送 · Shift+Enter 换行)"></textarea>
+                    <textarea id="composer-input" rows="1" spellcheck="false" autocomplete="off" placeholder="给助手分配任务…  (/ 命令 · @ 文件 · Enter 发送 · Shift+Enter 换行)"></textarea>
                   </div>
                   <div class="composer-bar">
                     <button id="btn-attach" class="comp-icon-btn" title="添加附件：图片、PDF、文本/代码文件（也可粘贴或拖入）" aria-label="添加附件"></button>

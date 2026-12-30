@@ -29,7 +29,21 @@ export function initPreview(): void {
   viewEl = document.getElementById("preview-view")!;
   on("active", () => {
     const tab = activeFileTab();
-    if (tab) void showFile(tab);
+    if (tab) {
+      void showFile(tab);
+    } else {
+      ++renderToken;
+      // Hidden DOM can keep thousands of highlighted spans, media decoders or an iframe alive.
+      viewEl.replaceChildren();
+    }
+    // Media bytes are outside the text cache budget. Keep only the visible tab's URLs.
+    for (const urls of [blobUrls, htmlUrls]) {
+      for (const [id, url] of urls) {
+        if (id === tab?.id) continue;
+        URL.revokeObjectURL(url);
+        urls.delete(id);
+      }
+    }
   });
   on("preview", (p) => {
     const tab = activeFileTab();
@@ -156,10 +170,10 @@ export async function showFile(tab: FileTab, force = false): Promise<void> {
   try {
     // Media files: metadata only here; the bytes are fetched as a binary blob URL when rendered.
     const data = await api.readPreview(tab.path, MEDIA_EXT.test(tab.path) ? 0 : 420_000);
+    if (token !== renderToken || !state.fileTabs.has(tab.id)) return;
     cache.delete(tab.id);
     cache.set(tab.id, data);
     prunePreviewMemory(tab.id);
-    if (token !== renderToken) return;
     if (state.active?.kind !== "file" || state.active.id !== tab.id) return;
     renderPreview(tab);
   } catch (err) {
@@ -300,6 +314,7 @@ function renderHeader(tab: FileTab, data: FilePreviewData): { header: HTMLElemen
 }
 
 function renderPreview(tab: FileTab): void {
+  if (activeFileTab()?.id !== tab.id) return;
   const data = cache.get(tab.id);
   if (!data) return;
   viewEl.hidden = false;
@@ -488,9 +503,8 @@ function languageForFile(data: FilePreviewData): string | undefined {
 
 function renderCodeView(tab: FileTab, data: FilePreviewData, body: HTMLElement): void {
   const text = data.text ?? "";
-  const lines = text.split("\n");
-  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-  const lineCount = Math.max(1, lines.length);
+  let lineCount = 1;
+  for (let i = text.indexOf("\n"); i >= 0 && i < text.length - 1; i = text.indexOf("\n", i + 1)) lineCount++;
   const lang = languageForFile(data);
   const resolved = resolveLang(lang);
   const highlighted = lang || resolved ? highlightCode(text, lang) : escapeText(text);
@@ -570,12 +584,13 @@ function renderHtmlPreview(tab: FileTab, data: FilePreviewData, body: HTMLElemen
 /**
  * Object URL for a media preview. The bytes arrive as an ArrayBuffer (binary IPC), so a
  * 30 MB video or PDF costs one buffer and one blob instead of base64 strings inside the
- * preview cache and a data: URL in the DOM. The URL lives until the tab is closed / evicted.
+ * preview cache and a data: URL in the DOM. Only the visible preview retains its URL.
  */
 async function getBlobUrl(tab: FileTab, data: FilePreviewData): Promise<string> {
   const existing = blobUrls.get(tab.id);
   if (existing) return existing;
   const bytes = await api.readMediaBytes(tab.path);
+  if (activeFileTab()?.id !== tab.id) throw new Error("预览已切换");
   const again = blobUrls.get(tab.id);
   if (again) return again;
   const url = URL.createObjectURL(new Blob([bytes], { type: data.mime || "application/octet-stream" }));
@@ -797,10 +812,10 @@ async function showDiffFile(tab: FileTab, force = false): Promise<void> {
   viewEl.appendChild(loading);
   try {
     const data = await api.gitFileDiff(meta.repoRoot, meta.base || null, meta.target, meta.path, meta.oldPath ?? null);
+    if (token !== renderToken || !state.fileTabs.has(tab.id)) return;
     diffCache.delete(tab.id);
     diffCache.set(tab.id, data);
     pruneDiffMemory(tab.id);
-    if (token !== renderToken) return;
     if (state.active?.kind !== "file" || state.active.id !== tab.id) return;
     renderDiffPreview(tab);
   } catch (err) {

@@ -475,7 +475,13 @@ function storeCached(key: string, md: string, html: string): void {
   }
   htmlCache.set(key, { md, html, chars });
   htmlCacheChars += chars;
-  while (htmlCacheChars > HTML_CACHE_MAX_CHARS || htmlCache.size > HTML_CACHE_MAX_ENTRIES) {
+  trimHtmlCache();
+}
+
+// Retain recent replies when minimized, without holding the full highlighted history.
+function trimHtmlCache(): void {
+  const budget = document.hidden ? 2_000_000 : HTML_CACHE_MAX_CHARS;
+  while (htmlCacheChars > budget || htmlCache.size > HTML_CACHE_MAX_ENTRIES) {
     const [oldKey, old] = htmlCache.entries().next().value as [string, MarkdownCacheEntry];
     htmlCache.delete(oldKey);
     htmlCacheChars -= old.chars;
@@ -532,6 +538,7 @@ let delegated = false;
 export function initMarkdownDelegation(): void {
   if (delegated) return;
   delegated = true;
+  document.addEventListener("visibilitychange", trimHtmlCache);
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
     if (!target) return;

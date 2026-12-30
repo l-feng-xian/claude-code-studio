@@ -1,4 +1,4 @@
-import type { PermissionMode } from "./types";
+import type { PermissionMode, Provider } from "./types";
 
 export interface BoolSettingKey {
   systemNotifications: boolean;
@@ -18,6 +18,18 @@ const VALID_PERMISSION_MODES: PermissionMode[] = ["auto", "default", "acceptEdit
 
 function keyOf(key: string): string {
   return `ccs.setting.${key}`;
+}
+
+export const providerLabel = (provider = getProvider()) => provider === "codex" ? "Codex" : "Claude Code";
+
+export function getProvider(): Provider {
+  try {
+    return localStorage.getItem(keyOf("provider")) === "codex" ? "codex" : "claude";
+  } catch { return "claude"; }
+}
+
+export function setProvider(value: Provider): void {
+  localStorage.setItem(keyOf("provider"), value);
 }
 
 export function getBoolSetting(key: keyof BoolSettingKey): boolean {

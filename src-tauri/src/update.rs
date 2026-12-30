@@ -30,7 +30,7 @@ fn api_base() -> String {
 /* ----------------------------- HTTP (WinHTTP) ----------------------------- */
 
 #[cfg(windows)]
-mod http {
+pub(crate) mod http {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -227,7 +227,7 @@ mod http {
 }
 
 #[cfg(not(windows))]
-mod http {
+pub(crate) mod http {
     pub fn get(
         _url: &str,
         _headers: &[(&str, &str)],

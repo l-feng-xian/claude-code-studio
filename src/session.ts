@@ -11,7 +11,8 @@ import {
   hudTurnEnd,
   hudTurnStart,
 } from "./hudtrack";
-import { getBoolSetting } from "./settings";
+import { currentProvider, handoff } from "./handoff";
+import { providerLabel, getBoolSetting } from "./settings";
 import {
   sessionCwd,
   DEFAULT_TITLE,
@@ -21,10 +22,12 @@ import {
   emit,
   getRuntime,
   isPathInside,
+  isRuntimeBusy,
   peekRuntime,
   projectById,
   relativePath,
-  rememberManagedSession,
+  resolveAgainst,
+  bindConversation,
   runtimes,
   scheduleSave,
   scopeKey,
@@ -159,6 +162,7 @@ function addLocalUserStep(rt: SessionRuntime, text: string, attachments: Attachm
     }
   }
   const step: Step = {
+    provider: rt.provider,
     key: `u:${uid()}`,
     kind: "user",
     timestamp: at,
@@ -221,7 +225,7 @@ function refuseInsert(rt: SessionRuntime, tab: SessionTab, step: Step): void {
     emit("session-draft", { tabId: tab.id, takeBack: true });
   }
   emitStep(rt, step);
-  addNotice(rt, "有一条消息未被 Claude 接收，已放回输入框", "error");
+  addNotice(rt, "有一条消息未被助手接收，已放回输入框", "error");
   requestRender(rt);
   scheduleSave();
 }
@@ -246,6 +250,7 @@ function ensureAssistantStep(rt: SessionRuntime, msgId: string, model: string | 
   let step = rt.stepByMsgId.get(msgId);
   if (!step) {
     step = {
+      provider: rt.provider,
       key: `m:${msgId}`,
       kind: "assistant",
       timestamp,
@@ -327,13 +332,17 @@ function countToolStats(rt: SessionRuntime, tool: ToolBlock): void {
     return;
   }
   rt.countedTools.add(tool.id);
+  const path = String(input.file_path ?? input.path ?? input.notebook_path ?? "").trim();
+  recordChange(rt, path, added, removed);
+}
+
+function recordChange(rt: SessionRuntime, rawPath: string, added: number, removed: number): void {
   if (added || removed) {
     rt.diffs.added += added;
     rt.diffs.removed += removed;
     emitMeta();
   }
   // Per-file record for the "本次会话改动" panel.
-  const rawPath = String(input.file_path ?? input.path ?? input.notebook_path ?? "").trim();
   if (rawPath) {
     const key = scopeKey(rawPath);
     const cur = rt.changedFiles.get(key) || { path: rawPath, added: 0, removed: 0, edits: 0, lastAt: 0 };
@@ -488,7 +497,7 @@ function failRunningBackgroundTasks(rt: SessionRuntime): void {
     if (t.status === "running") {
       t.status = "failed";
       t.endAt = Date.now();
-      t.summary = t.summary || "Claude 进程已结束";
+      t.summary = t.summary || "CLI 进程已结束";
       changed = true;
     }
   }
@@ -564,6 +573,22 @@ function attachToolResult(rt: SessionRuntime, msg: any, block: any, fromHistory 
   finalizeToolDisplay(tool);
   hudToolResult(rt, tool, msg, ts(msg.timestamp));
   noteBackgroundTool(rt, tool, msg, text);
+  if (!isError && tool.name === "Codex 文件修改" && !rt.countedTools.has(id) && Array.isArray(tool.input?.changes)) {
+    rt.countedTools.add(id);
+    const tab = state.sessionTabs.get(rt.tabId);
+    const base = tab && sessionCwd(tab);
+    const paths: string[] = [];
+    for (const change of tool.input.changes) {
+      if (!change?.path) continue;
+      const path = base ? resolveAgainst(base, change.path) : change.path;
+      const lines = String(change.diff || "").split("\n");
+      const added = lines.filter(l => l.startsWith("+") && !l.startsWith("+++ ")).length;
+      const removed = lines.filter(l => l.startsWith("-") && !l.startsWith("--- ")).length;
+      recordChange(rt, path, added, removed);
+      paths.push(path);
+    }
+    if (!fromHistory && paths.length) emit("files-changed", { paths });
+  }
   if (!fromHistory) noteFileToolResult(tool);
   if (tool.permissionId) {
     const item = rt.permissions.find((p) => p.requestId === tool.permissionId);
@@ -894,6 +919,7 @@ function handleUserMessage(rt: SessionRuntime, msg: any, fromHistory: boolean): 
 
   if (fromHistory && historyBlocks.length) {
     rt.steps.push({
+      provider: rt.provider,
       key: `u:${msg.uuid || uid()}`,
       kind: "user",
       timestamp: ts(msg.timestamp),
@@ -919,6 +945,19 @@ function strings(v: any): string[] {
   return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
 }
 
+function restoreLaunch(rt: SessionRuntime, tab: SessionTab): void {
+  const pending = rt.pendingLaunch;
+  if (!pending) return;
+  rt.pendingLaunch = undefined;
+  rt.steps = rt.steps.filter(step => step.uuid !== pending.uuid);
+  rt.byUuid.delete(pending.uuid);
+  tab.draft = [pending.text, tab.draft].filter(Boolean).join("\n");
+  tab.attachments = [...pending.attachments, ...tab.attachments];
+  tab.contextFiles = [...new Set([...pending.contextFiles, ...tab.contextFiles])];
+  scheduleSave();
+  emit("session-draft", { tabId: tab.id, takeBack: true });
+}
+
 function handleInit(rt: SessionRuntime, tab: SessionTab, msg: any): void {
   const info: InitInfo = {
     sessionId: String(msg.session_id || ""),
@@ -936,14 +975,19 @@ function handleInit(rt: SessionRuntime, tab: SessionTab, msg: any): void {
     capabilities: strings(msg.capabilities),
   };
   rt.init = info;
+  rt.pendingLaunch = undefined;
+  if (rt.provider === "codex") {
+    rt.sendReady = true;
+    flushPendingInserts(tab, rt);
+  }
   rt.processAlive = true;
   rt.sleeping = false;
   // The CLI starts in the mode it was launched with (or one it chose itself, e.g. it may refuse
   // bypassPermissions): its report is what the session really runs in.
   noteCliMode(rt, msg.permissionMode);
   if (info.sessionId) {
-    tab.claudeSessionId = info.sessionId;
-    rememberManagedSession(info.sessionId, projectById(tab.projectId)?.path);
+    if (rt.provider === "claude") rt.hasClaude = true;
+    bindConversation(tab, info.sessionId);
   }
   rt.historyLoaded = true;
   if (info.model) rt.effectiveModel = info.model;
@@ -972,6 +1016,7 @@ function contextWindowFor(modelUsage: any, rt: SessionRuntime): number | undefin
 
 /** A reopened session starts from the context window its last result reported. */
 function restoreContextWindow(tab: SessionTab, rt: SessionRuntime): void {
+  if (currentProvider(rt) === "codex") return;
   const saved = tab.contextWindow;
   if (rt.contextWindowReported || !saved || saved <= 0) return;
   rt.usage.contextWindow = saved;
@@ -988,6 +1033,8 @@ function lastStepModel(rt: SessionRuntime): string | undefined {
 
 function handleResult(rt: SessionRuntime, tab: SessionTab, msg: any): void {
   const success = msg.subtype === "success" && !msg.is_error;
+  if (!success) restoreLaunch(rt, tab);
+  else rt.pendingLaunch = undefined;
   const wasStopped = rt.stopRequested;
   // User messages this result belongs to.
   const answered = new Set<string>();
@@ -1008,7 +1055,7 @@ function handleResult(rt: SessionRuntime, tab: SessionTab, msg: any): void {
       scheduleSave();
     }
   }
-  if (!usage.contextWindow) usage.contextWindow = 200_000;
+  if (rt.provider !== "codex" && !usage.contextWindow) usage.contextWindow = 200_000;
   if (!(usage.contextUsed > 0)) {
     const u = msg.usage || {};
     const sum =
@@ -1132,6 +1179,7 @@ function finishTurn(rt: SessionRuntime, tab: SessionTab, msg: any, success: bool
       );
       if (!duplicate) {
         const step: Step = {
+          provider: rt.provider,
           key: `res:${msg.uuid || ++rt.counter}`,
           kind: "assistant",
           timestamp: Date.now(),
@@ -1173,15 +1221,19 @@ function finishTurn(rt: SessionRuntime, tab: SessionTab, msg: any, success: bool
   const tabRef = tab;
   // Free the CLI process after an idle period; the next message transparently resumes the session.
   if (rt.sleepTimer) window.clearTimeout(rt.sleepTimer);
-  rt.sleepTimer = window.setTimeout(() => {
+  const sleepWhenIdle = () => {
     rtRef.sleepTimer = undefined;
-    if (rtRef.running || !rtRef.processAlive) return;
-    if (peekRuntime(tabRef.id) !== rtRef) return;
+    if (rtRef.running || !rtRef.processAlive || peekRuntime(tabRef.id) !== rtRef) return;
+    if (isRuntimeBusy(rtRef)) {
+      rtRef.sleepTimer = window.setTimeout(sleepWhenIdle, IDLE_SLEEP_MS);
+      return;
+    }
     rtRef.sleeping = true;
     rtRef.processAlive = false;
     rtRef.sendReady = false;
     void api.sessionStop(tabRef.id).catch(() => {});
-  }, IDLE_SLEEP_MS);
+  };
+  rt.sleepTimer = window.setTimeout(sleepWhenIdle, IDLE_SLEEP_MS);
 }
 
 function handleControlRequest(rt: SessionRuntime, msg: any): void {
@@ -1209,6 +1261,9 @@ function handleControlRequest(rt: SessionRuntime, msg: any): void {
   if (item.toolUseId) {
     const tool = rt.toolById.get(item.toolUseId);
     if (tool) {
+      if (rt.provider === "codex") {
+        item.input = { ...tool.input, ...Object.fromEntries(Object.entries(item.input).filter(([, v]) => v != null)) };
+      }
       tool.permissionId = requestId;
       tool.expanded = true;
     }
@@ -1222,7 +1277,7 @@ function handleControlRequest(rt: SessionRuntime, msg: any): void {
           ? "计划已就绪，等待你的确认"
           : item.toolName === "AskUserQuestion"
             ? "Claude 需要你的回答"
-            : `Claude 请求使用 ${item.toolName}`;
+            : `${providerLabel(rt.provider)} 请求使用 ${item.toolName}`;
       pushSystemNotification(tab, short);
     }
   }
@@ -1330,8 +1385,11 @@ export type RewindFilesOutcome = { ok: true; data: RewindFilesResult } | { ok: f
  */
 export async function rewindFiles(tab: SessionTab, userMessageId: string, dryRun: boolean): Promise<RewindFilesOutcome> {
   const rt = getRuntime(tab.id);
+  if (rt.provider === "codex" || currentProvider(rt) === "codex") {
+    return { ok: false, error: "Codex 不支持 Claude Code 文件检查点，可仅回退对话" };
+  }
   if (!rt.processAlive || !rt.sendReady) {
-    return { ok: false, error: "Claude 进程不在运行，先发送一条消息后才能回退代码改动" };
+    return { ok: false, error: "CLI 进程不在运行，先发送一条消息后才能回退代码改动" };
   }
   if (!userMessageId) return { ok: false, error: "这条消息没有代码检查点" };
   const requestId = `rw-${uid()}`;
@@ -1438,6 +1496,24 @@ function handleReplayUser(rt: SessionRuntime, msg: any): boolean {
 export function applyCliMessage(rt: SessionRuntime, tab: SessionTab, msg: any, fromHistory = false): void {
   if (!msg || typeof msg !== "object") return;
   switch (msg.type) {
+    case "codex_usage": {
+      const usage = msg.usage;
+      if (usage?.modelContextWindow > 0) {
+        rt.usage.contextWindow = usage.modelContextWindow;
+        rt.contextWindowReported = true;
+      }
+      if (usage?.last) {
+        const last = usage.last;
+        hudAssistantUsage(rt, { message: { id: msg.id, usage: {
+          input_tokens: Math.max(0, last.inputTokens - last.cachedInputTokens),
+          cache_read_input_tokens: last.cachedInputTokens,
+          output_tokens: last.outputTokens,
+        } } }, Date.now());
+        rt.usage.contextUsed = Number(last.totalTokens || 0);
+      }
+      emitMeta();
+      break;
+    }
     case "system":
       if (msg.subtype === "init") handleInit(rt, tab, msg);
       else if (msg.subtype === "status") {
@@ -1525,6 +1601,7 @@ export function applyCliMessage(rt: SessionRuntime, tab: SessionTab, msg: any, f
 /* ------------------------------------------------------------------ */
 
 function handleExit(rt: SessionRuntime, tab: SessionTab, ev: SessionEvent): void {
+  restoreLaunch(rt, tab);
   const wasRunning = rt.running;
   const wasStopping = rt.stopRequested;
   const wasSleeping = rt.sleeping;
@@ -1561,7 +1638,7 @@ function handleExit(rt: SessionRuntime, tab: SessionTab, ev: SessionEvent): void
       tool.partial = false;
       tool.status = "error";
       tool.isError = true;
-      if (!tool.result) tool.result = wasStopping ? "操作已中断" : "Claude 进程已结束，未返回结果";
+      if (!tool.result) tool.result = wasStopping ? "操作已中断" : "CLI 进程已结束，未返回结果";
       if (!tool.userToggled) tool.expanded = true;
     }
   }
@@ -1576,14 +1653,14 @@ function handleExit(rt: SessionRuntime, tab: SessionTab, ev: SessionEvent): void
     const code = ev.code;
     const tail = (ev.stderrTail && ev.stderrTail.length ? ev.stderrTail : rt.stderrTail).slice(-4).join("\n");
     if (wasRunning && !wasStopping) {
-      const message = tail ? `Claude 进程意外退出（代码 ${code ?? "?"}）：\n${tail}` : `Claude 进程意外退出（代码 ${code ?? "?"}）`;
+      const message = tail ? `CLI 进程意外退出（代码 ${code ?? "?"}）：\n${tail}` : `CLI 进程意外退出（代码 ${code ?? "?"}）`;
       rt.error = message;
       addNotice(rt, message, "error");
-      toast("Claude 进程意外退出，请查看会话中的错误信息", "error");
+      toast("CLI 进程意外退出，请查看会话中的错误信息", "error");
     } else if (wasStopping) {
       addNotice(rt, "已中断");
     } else if (code !== 0 && code !== null && code !== undefined && tail) {
-      addNotice(rt, `Claude 进程已退出（代码 ${code}）：${tail}`, "error");
+      addNotice(rt, `CLI 进程已退出（代码 ${code}）：${tail}`, "error");
     }
   }
   // Entries typed while the previous run was starting never reached a CLI: hand them back.
@@ -1637,7 +1714,7 @@ export async function initSessionBridge(): Promise<void> {
 
 export async function loadHistory(tab: SessionTab): Promise<void> {
   const rt = getRuntime(tab.id);
-  if (rt.historyLoaded || rt.historyLoading || !tab.claudeSessionId) return;
+  if (rt.historyLoaded || rt.historyLoading || !tab.conversationId) return;
   const project = projectById(tab.projectId);
   if (!project) {
     rt.historyLoaded = true;
@@ -1647,21 +1724,32 @@ export async function loadHistory(tab: SessionTab): Promise<void> {
   restoreContextWindow(tab, rt);
   requestRender(rt);
   try {
-    const res = await api.loadSession(sessionCwd(tab) || project.path, tab.claudeSessionId);
+    const res = await api.loadSession(sessionCwd(tab) || project.path, tab.conversationId);
+    // Rapid tab switches can evict a runtime while its history is still in flight.
+    if (peekRuntime(tab.id) !== rt) return;
+    rt.hasClaude = res.hasClaude ?? true;
+    if (res.cwd && res.cwd !== project.path) tab.cwd = res.cwd;
     for (const ev of res.events) {
+      rt.provider = ev.provider === "codex" ? "codex" : "claude";
+      const before = rt.steps.length;
       applyCliMessage(rt, tab, ev, true);
+      if (ev.provider === "snapshot" && rt.steps.length > before) rt.steps[before].provider = "snapshot";
     }
     rt.historyTruncated = !!res.truncated;
   } catch (err) {
+    if (peekRuntime(tab.id) !== rt) return;
+    rt.historyError = true;
     console.warn("加载历史会话失败", err);
     const msg = err instanceof Error ? err.message : String(err);
-    addNotice(rt, `无法读取历史记录：${msg}（仍可继续发送消息恢复对话）`, "error");
+    addNotice(rt, `无法读取历史记录：${msg}（请重新打开会话后重试）`, "error");
   } finally {
     rt.historyLoading = false;
     rt.historyLoaded = true;
-    requestRender(rt);
-    emitMeta();
-    hudFinishAfterHistory(rt);
+    if (peekRuntime(tab.id) === rt) {
+      requestRender(rt);
+      emitMeta();
+      hudFinishAfterHistory(rt);
+    }
   }
 }
 
@@ -1688,7 +1776,7 @@ function shouldSystemNotify(): boolean {
 }
 
 function pushSystemNotification(tab: SessionTab, body: string): void {
-  void api.notifyTaskDone(tab.id, `Claude Code · ${tab.title || "会话"}`, body).catch(() => {});
+  void api.notifyTaskDone(tab.id, `${providerLabel(peekRuntime(tab.id)?.provider)} · ${tab.title || "会话"}`, body).catch(() => {});
 }
 
 /**
@@ -1735,7 +1823,7 @@ function deliverInsert(tab: SessionTab, rt: SessionRuntime, item: { uuid: string
     if (i >= 0) rt.steps.splice(i, 1);
     const text = stepText(item.step);
     if (text) tab.draft = tab.draft.trim() ? `${text}\n${tab.draft}` : text;
-    addNotice(rt, `消息未能送达 Claude：${msg}`, "error");
+    addNotice(rt, `消息未能送达助手：${msg}`, "error");
     scheduleSave();
     emit("session-draft", { tabId: tab.id });
     requestRender(rt);
@@ -1795,11 +1883,26 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     toast("当前会话没有关联的项目", "error");
     return false;
   }
+  if (tab.conversationId && !rt.historyLoaded) {
+    if (rt.historyLoading) { toast("历史记录正在载入"); return false; }
+    await loadHistory(tab);
+  }
+  if (rt.historyError) { toast("无法读取历史，请重新打开会话后重试", "error"); return false; }
+  const provider = currentProvider(rt);
+  if (state.updatingCli === provider) {
+    toast(providerLabel(provider) + " 正在更新，请稍后再发送");
+    return false;
+  }
+  const codex = provider === "codex";
+  if (codex && attachments.some(a => a.kind === "pdf")) {
+    toast("Codex 支持文本和图片附件，请移除 PDF 或切换到 Claude Code", "error");
+    return false;
+  }
   const composed = composePrompt(tab, text, attachments, contextFiles);
   if (!composed) return false;
   const { sendText, content } = composed;
   // /compact typed or clicked by the user: the next compact_boundary is a manual one.
-  if (/^\/compact(?:\s|$)/.test(sendText.trim())) rt.compactRequested = true;
+  if (!codex && /^\/compact(?:\s|$)/.test(sendText.trim())) rt.compactRequested = true;
 
   // Claude is working: insert the message into the running task instead of waiting for it.
   if (rt.running && !opts.silent) {
@@ -1810,8 +1913,20 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     window.clearTimeout(rt.sleepTimer);
     rt.sleepTimer = undefined;
   }
+  const bridge = tab.conversationId ? handoff(rt.steps, provider) : undefined;
+  if (rt.provider !== provider) {
+    rt.cliMode = null;
+    rt.modeReq = null;
+    rt.init = undefined;
+    rt.effectiveModel = "";
+    rt.contextWindowReported = false;
+    rt.usage.contextWindow = rt.usage.contextUsed = 0;
+    rt.stderrTail = [];
+  }
+  rt.provider = provider;
   const uuid = uid();
   if (!opts.silent) {
+    if (codex || !rt.processAlive || !rt.init) rt.pendingLaunch = { uuid, text, attachments, contextFiles };
     addLocalUserStep(rt, sendText, attachments, Date.now(), uuid);
     if (!tab.customTitle && (tab.title === DEFAULT_TITLE || !tab.title)) {
       const titleSource = text || (contextFiles.length ? contextFiles[0].split(/[\\/]/).pop() || "" : "");
@@ -1847,16 +1962,21 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     await api.sessionPrepare({
       tabId: tab.id,
       cwd: sessionCwd(tab) || project.path,
-      mode: tab.mode,
-      model: tab.model || null,
-      effort: tab.effort || null,
-      resumeSessionId: tab.claudeSessionId || null,
+      provider,
+      title: tab.title,
+      project: project.path,
+      conversationId: tab.conversationId || (codex ? uid() : undefined),
+      handoff: bridge,
+      mode: codex ? tab.codexMode || "default" : tab.mode,
+      model: (codex ? tab.codexModel : tab.model) || null,
+      effort: (codex ? tab.codexEffort : tab.effort) || null,
+      resumeSessionId: !codex && rt.hasClaude ? tab.conversationId : null,
     });
     rt.processAlive = true;
     // A reused CLI process keeps its own mode: make sure it switches to the tab's mode before the
     // prompt arrives (a freshly spawned one was launched with it). Like the VS Code plugin, the
     // chosen mode is (re)asserted at the start of every turn.
-    if (rt.cliMode && rt.cliMode !== tab.mode) {
+    if (!codex && rt.cliMode && rt.cliMode !== tab.mode) {
       const rid = uid("mode");
       const prev = rt.cliMode;
       rt.modeReq = { id: rid, mode: tab.mode, prev };
@@ -1870,8 +1990,10 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     }
     // Write after preparation so Rust can spawn or reuse the process for this tab.
     await api.sessionSend(tab.id, content, uuid);
-    rt.sendReady = true;
-    flushPendingInserts(tab, rt);
+    if (!codex) {
+      rt.sendReady = true;
+      flushPendingInserts(tab, rt);
+    }
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1891,6 +2013,12 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
       }
     }
     if (!opts.silent) {
+      rt.pendingLaunch = undefined;
+      const unsent = rt.byUuid.get(uuid);
+      if (unsent) {
+        rt.steps = rt.steps.filter(s => s !== unsent);
+        rt.byUuid.delete(uuid);
+      }
       // Give the user their draft back so nothing is lost on a failed launch
       // (after any messages taken back from pendingInserts above).
       tab.draft = tab.draft.trim() ? `${text}\n${tab.draft}` : text;
@@ -1907,6 +2035,7 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
 }
 
 async function forceStop(rt: SessionRuntime, tab: SessionTab): Promise<void> {
+  restoreLaunch(rt, tab);
   if (rt.interruptFallback) {
     window.clearTimeout(rt.interruptFallback);
     rt.interruptFallback = undefined;
@@ -2059,7 +2188,23 @@ export async function respondPermission(
   }
 }
 
+/** Codex reads model, effort and sandbox when the transport opens. */
+function updateCodex(tab: SessionTab, patch: Partial<Pick<SessionTab, "codexMode" | "codexModel" | "codexEffort">>): void {
+  const rt = getRuntime(tab.id);
+  if (rt.running) return;
+  Object.assign(tab, patch);
+  if (rt.provider === "codex" && rt.processAlive) {
+    rt.processAlive = false;
+    rt.effectiveModel = "";
+    void api.sessionStop(tab.id).catch(() => {});
+  }
+  scheduleSave();
+  emit("session-draft", { tabId: tab.id });
+}
+
 export function changeMode(tab: SessionTab, mode: PermissionMode): void {
+  if (currentProvider(peekRuntime(tab.id)) === "codex")
+    return updateCodex(tab, { codexMode: mode === "plan" ? "plan" : "default" });
   const prev = tab.mode;
   if (prev === mode) {
     emit("session-draft", { tabId: tab.id });
@@ -2097,6 +2242,7 @@ export function changeMode(tab: SessionTab, mode: PermissionMode): void {
 }
 
 export function changeModel(tab: SessionTab, model: string): void {
+  if (currentProvider(peekRuntime(tab.id)) === "codex") return updateCodex(tab, { codexModel: model });
   tab.model = model;
   tab.updatedAt = Date.now();
   scheduleSave();
@@ -2105,6 +2251,7 @@ export function changeModel(tab: SessionTab, model: string): void {
 }
 
 export function changeEffort(tab: SessionTab, effort: SessionTab["effort"]): void {
+  if (currentProvider(peekRuntime(tab.id)) === "codex") return updateCodex(tab, { codexEffort: effort });
   tab.effort = effort;
   tab.updatedAt = Date.now();
   scheduleSave();

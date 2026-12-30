@@ -4,10 +4,12 @@ import {
   activeSessionTab,
   basename,
   emit,
+  managedSessionId,
   normalizePath,
   on,
   peekRuntime,
   projectById,
+  rememberManagedSession,
   samePath,
   scheduleSave,
   smScopeKey,
@@ -101,6 +103,11 @@ export function initSessionsView(): void {
   on("sidebar-mode", (p) => {
     if (p?.mode === "sessions") handleSidebarMode("sessions");
   });
+  on("session-created", ({ path }) => {
+    resetFilters();
+    ui.managerCollapsed = false;
+    getCollapse(smScopeKey(path)).ungrouped = false;
+  });
   on("tabs", () => {
     if (state.sidebarMode === "sessions") {
       render();
@@ -116,20 +123,18 @@ export function initSessionsView(): void {
   on("session-permissions", () => {
     if (state.sidebarMode === "sessions") render();
   });
-  on("session-meta", () => {
-    if (state.sidebarMode === "sessions") render();
-  });
+  // Usage and model metadata do not affect rows. Titles arrive via "tabs".
   on("sessions-refresh", () => {
+    // A first turn can finish and its tab close within the cache window.
+    if (loadedScope) loadedScope.at = 0;
     if (state.sidebarMode === "sessions") {
       void refreshSessions(false, false);
-      render();
     }
   });
   on("sidebar", () => {
     if (state.sidebarMode === "sessions") {
       const scope = resolveScopePath();
       if (!scope || !loadedScope || loadedScope.scopeKey !== smScopeKey(scope)) void refreshSessions(false, true);
-      else render();
     }
   });
   if (state.sidebarMode === "sessions") handleSidebarMode("sessions");
@@ -139,6 +144,8 @@ export function handleSidebarMode(mode: "projects" | "sessions"): void {
   if (!inited) return;
   if (mode !== "sessions") {
     closeSessionsMenu();
+    setListRenderer(null);
+    viewEl?.replaceChildren();
     return;
   }
   const scope = resolveScopePath();
@@ -224,7 +231,7 @@ function projectPathForManaged(sessionId: string): string | null {
   const mapped = sm().sessionProjects?.[sessionId];
   if (mapped) return mapped;
   for (const tab of state.sessionTabs.values()) {
-    if (tab.claudeSessionId === sessionId) {
+    if (managedSessionId(tab) === sessionId) {
       const p = projectById(tab.projectId);
       if (p) return p.path;
     }
@@ -263,6 +270,13 @@ function setScope(path: string): void {
   state.sessionScopePath = normalized;
   const project = state.projects.find((p) => samePath(p.path, normalized));
   if (project) state.activeProjectId = project.id;
+  resetFilters();
+  scheduleSave();
+  emit("sidebar");
+  void refreshSessions(true, true);
+}
+
+function resetFilters(): void {
   ui.query = "";
   ui.searchOpen = false;
   ui.activeOnly = false;
@@ -270,9 +284,6 @@ function setScope(path: string): void {
   ui.renamingSessionId = null;
   ui.renamingGroupId = null;
   ui.newGroupId = null;
-  scheduleSave();
-  emit("sidebar");
-  void refreshSessions(true, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -397,7 +408,7 @@ function formatAgeShort(ts: number): string {
 /* View model                                                          */
 /* ------------------------------------------------------------------ */
 
-function buildViewModel(): SessionsViewModel | null {
+export function buildViewModel(): SessionsViewModel | null {
   const scopePath = resolveScopePath();
   if (!scopePath) return null;
   const scopeKey = smScopeKey(scopePath);
@@ -407,20 +418,12 @@ function buildViewModel(): SessionsViewModel | null {
   const openVscode = new Set(manager.vscodeOpenIds);
   const unreadSet = new Set(manager.unreadIds);
 
-  const tabs: SessionTab[] = [];
-  for (const tab of state.sessionTabs.values()) {
-    if (!tab.claudeSessionId) continue;
-    const p = projectById(tab.projectId);
-    if (p && samePath(p.path, scopePath)) tabs.push(tab);
-  }
   const tabBySid = new Map<string, SessionTab>();
-  for (const t of tabs) if (t.claudeSessionId) tabBySid.set(t.claudeSessionId, t);
-  const activeTab = activeSessionTab();
-  let activeSid: string | null = null;
-  if (activeTab?.claudeSessionId) {
-    const p = projectById(activeTab.projectId);
-    if (p && samePath(p.path, scopePath)) activeSid = activeTab.claudeSessionId;
+  for (const tab of state.sessionTabs.values()) {
+    const p = projectById(tab.projectId);
+    if (p && samePath(p.path, scopePath)) tabBySid.set(managedSessionId(tab), tab);
   }
+  const activeTab = activeSessionTab();
 
   const managed = manager.managedSessionIds;
   const managedSet = managed === null ? null : new Set(managed);
@@ -435,10 +438,9 @@ function buildViewModel(): SessionsViewModel | null {
     }
   }
   // Include sessions opened in this app even if their file is not in the scan yet.
-  for (const t of tabs) {
-    if (t.claudeSessionId && !seen.has(t.claudeSessionId)) {
-      seen.add(t.claudeSessionId);
-      all.push({ id: t.claudeSessionId, title: t.title || "新会话", mtime: t.updatedAt || Date.now(), size: 0, messages: 0 });
+  for (const [id, tab] of tabBySid) {
+    if (!seen.has(id)) {
+      all.push({ id, title: tab.title || "新会话", mtime: tab.updatedAt || Date.now(), size: 0, messages: 0 });
     }
   }
   all.sort((a, b) => b.mtime - a.mtime);
@@ -480,7 +482,7 @@ function buildViewModel(): SessionsViewModel | null {
       archived,
       groupId: archived ? null : groupOf.get(s.id) ?? null,
       open,
-      current: activeSid === s.id,
+      current: !!tab && tab === activeTab,
       waiting,
       working,
       unreadActive,
@@ -519,13 +521,9 @@ function itemMatches(it: ManagedSession, query: string): boolean {
 function openManaged(item: ManagedSession, scopePath: string): void {
   const project = ensureProjectForPath(scopePath);
   if (!project) return;
-  for (const tab of state.sessionTabs.values()) {
-    if (tab.claudeSessionId !== item.id) continue;
-    const p = projectById(tab.projectId);
-    if (p && samePath(p.path, scopePath)) {
-      activateTab({ kind: "session", id: tab.id });
-      return;
-    }
+  if (item.tabId) {
+    activateTab({ kind: "session", id: item.tabId });
+    return;
   }
   openSessionFromHistory(project.id, item.id, item.title);
 }
@@ -555,7 +553,7 @@ function commitSessionRename(id: string, raw: string): void {
     sm().titles[id] = title;
     // Keep an already-open tab in sync with the manager title.
     for (const tab of state.sessionTabs.values()) {
-      if (tab.claudeSessionId === id) {
+      if (managedSessionId(tab) === id) {
         tab.title = title;
         tab.customTitle = true;
         tab.updatedAt = Date.now();
@@ -743,9 +741,9 @@ function render(): void {
   const titleRow = el("div", "sm-title-row");
   const viewTitle = el("div", "sm-view-title");
   viewTitle.innerHTML = `<span class="sm-view-ico">${ico("spark")}</span>`;
-  viewTitle.appendChild(el("span", "", "Claude Code: Sessions"));
+  viewTitle.appendChild(el("span", "", "会话管理"));
   const titleActions = el("div", "sm-title-actions");
-  const scanBtn = iconButton("scan", "扫描本机 Claude 会话，勾选后导入", "sm-icon-btn sm-import-btn sm-scan-btn");
+  const scanBtn = iconButton("scan", "扫描本机会话，勾选后导入", "sm-icon-btn sm-import-btn sm-scan-btn");
   scanBtn.addEventListener("click", openScanModal);
   const refreshBtn = iconButton("refresh", "刷新会话列表", "sm-icon-btn");
   refreshBtn.addEventListener("click", () => void refreshSessions(true, true));
@@ -869,10 +867,6 @@ function render(): void {
 
   /* toolbar state */
   const syncToolbar = () => {
-    const view = buildViewModel();
-    const ac = view?.counts.active ?? 0;
-    const span = activeToggle.querySelector("span");
-    if (span) span.textContent = `Active · ${ac}`;
     activeToggle.classList.toggle("on", ui.activeOnly);
     activeToggle.setAttribute("aria-pressed", ui.activeOnly ? "true" : "false");
     const activeFilters = ui.statusFilters.size;
@@ -906,13 +900,12 @@ function render(): void {
   });
 
   // Bind the list renderer to this freshly created container.
-  setListRenderer(() => {
-    const fresh = buildViewModel();
+  const drawList = (fresh: SessionsViewModel | null) => {
     if (!fresh) {
       list.replaceChildren(renderEmptyState("no-scope"));
       return;
     }
-    if (loading && (!loadedScope || loadedScope.scopeKey !== fresh.scopeKey)) {
+    if (!fresh.items.length && loading && (!loadedScope || loadedScope.scopeKey !== fresh.scopeKey)) {
       const loadingEl = el("div", "sm-loading");
       loadingEl.innerHTML = `<div class="spinner"></div><div>Loading sessions…</div>`;
       list.replaceChildren(loadingEl);
@@ -925,12 +918,16 @@ function render(): void {
       const retry = el("button", "btn btn-ghost", "Retry");
       retry.addEventListener("click", () => void refreshSessions(true, true));
       err.appendChild(retry);
-      list.replaceChildren(err);
+      if (fresh.items.length) {
+        renderListInto(list, fresh);
+        list.appendChild(err);
+      } else list.replaceChildren(err);
       return;
     }
     renderListInto(list, fresh);
-  });
-  renderList();
+  };
+  setListRenderer(() => drawList(buildViewModel()));
+  drawList(vm);
 }
 
 function renderNoScope(): void {
@@ -940,9 +937,9 @@ function renderNoScope(): void {
   const titleRow = el("div", "sm-title-row");
   const viewTitle = el("div", "sm-view-title");
   viewTitle.innerHTML = `<span class="sm-view-ico">${ico("spark")}</span>`;
-  viewTitle.appendChild(el("span", "", "Claude Code: Sessions"));
+  viewTitle.appendChild(el("span", "", "会话管理"));
   const actions = el("div", "sm-title-actions");
-  const scanBtn = iconButton("scan", "扫描本机 Claude 会话，勾选后导入", "sm-icon-btn sm-import-btn sm-scan-btn");
+  const scanBtn = iconButton("scan", "扫描本机会话，勾选后导入", "sm-icon-btn sm-import-btn sm-scan-btn");
   scanBtn.addEventListener("click", openScanModal);
   actions.appendChild(scanBtn);
   titleRow.append(viewTitle, actions);
@@ -974,7 +971,7 @@ function renderEmptyState(kind: "no-scope" | "empty"): HTMLElement {
   const wrap = el("div", "sm-empty");
   if (kind === "no-scope") {
     wrap.appendChild(el("div", "sm-empty-title", "No project selected"));
-    wrap.appendChild(el("div", "sm-empty-sub", "添加一个项目，或直接扫描本机已有的 Claude 会话，勾选后导入并自动加入对应项目。"));
+    wrap.appendChild(el("div", "sm-empty-sub", "添加一个项目，或直接扫描本机已有的会话，勾选后导入并自动加入对应项目。"));
     const actions = el("div", "sm-empty-actions");
     const addBtn = el("button", "btn btn-primary");
     addBtn.innerHTML = `${ico("folderPlus")}<span>添加项目文件夹</span>`;
@@ -987,7 +984,7 @@ function renderEmptyState(kind: "no-scope" | "empty"): HTMLElement {
     return wrap;
   }
   wrap.appendChild(el("div", "sm-empty-title", "No sessions yet"));
-  wrap.appendChild(el("div", "sm-empty-sub", "在这个项目里和 Claude Code 对话后，会话会出现在这里。也可以扫描本机已存在的 Claude 会话，勾选后导入。"));
+  wrap.appendChild(el("div", "sm-empty-sub", "新建的会话会自动出现在这里。也可以扫描并导入本机已有的会话。"));
   const actions = el("div", "sm-empty-actions");
   const newBtn = el("button", "btn btn-primary");
   newBtn.innerHTML = `${ico("plus")}<span>New session</span>`;
@@ -1280,7 +1277,7 @@ function renderRow(vm: SessionsViewModel, item: ManagedSession): HTMLElement {
   row.dataset.id = item.id;
   row.setAttribute("role", "button");
   row.tabIndex = 0;
-  row.title = `${item.title}\n${item.id}`;
+  row.title = item.id === item.tabId ? item.title : `${item.title}\n${item.id}`;
 
   const dot = el("span", "sm-dot");
   row.appendChild(dot);
@@ -1592,7 +1589,7 @@ function openRowMenu(x: number, y: number, item: ManagedSession, vm: SessionsVie
   } else {
     menu.appendChild(menuButton("归档", { icon: "archive", onClick: () => archiveSession(item.id) }));
   }
-  menu.appendChild(el("div", "menu-sep"));
+  if (!item.archived || item.id !== item.tabId) menu.appendChild(el("div", "menu-sep"));
   if (!item.archived) {
     if (vm.groups.length) {
       menu.appendChild(el("div", "menu-section", "Move to group"));
@@ -1610,9 +1607,11 @@ function openRowMenu(x: number, y: number, item: ManagedSession, vm: SessionsVie
       }
     }
     menu.appendChild(menuButton("用此会话新建分组", { icon: "folderPlus", onClick: () => startNewGroup(item.id) }));
-    menu.appendChild(el("div", "menu-sep"));
   }
-  menu.appendChild(menuButton("复制会话 ID", { icon: "copy", onClick: () => void copyText(item.id, "已复制会话 ID") }));
+  if (item.id !== item.tabId) {
+    if (!item.archived) menu.appendChild(el("div", "menu-sep"));
+    menu.appendChild(menuButton("复制会话 ID", { icon: "copy", onClick: () => void copyText(item.id, "已复制会话 ID") }));
+  }
   openMenuAt(x, y, menu, { width: 240 });
 }
 
@@ -1866,7 +1865,7 @@ function renderScanGroups(): void {
     const empty = el("div", "scan-state");
     const hasFilter = !!st.query.trim() || st.tab !== "all";
     empty.appendChild(el("div", "scan-state-title", hasFilter ? "没有匹配的会话" : "没有找到会话"));
-    empty.appendChild(el("div", "scan-state-sub", hasFilter ? "换一个关键词，或切换到「全部」查看所有已扫描到的会话。" : "已检查 ~/.claude/projects，但其中还没有 Claude Code 会话记录。"));
+    empty.appendChild(el("div", "scan-state-sub", hasFilter ? "换一个关键词，或切换到「全部」查看所有已扫描到的会话。" : "未找到本地 Claude Code 或 Studio 会话记录。"));
     if (hasFilter) {
       const reset = el("button", "btn btn-ghost", "清除搜索与筛选");
       reset.addEventListener("click", () => {
@@ -1964,16 +1963,16 @@ function renderScanModal(): void {
   const card = el("div", "scan-modal");
   card.setAttribute("role", "dialog");
   card.setAttribute("aria-modal", "true");
-  card.setAttribute("aria-label", "扫描本机 Claude 会话");
+  card.setAttribute("aria-label", "扫描本机会话");
 
   const head = el("div", "scan-head");
   const titles = el("div", "scan-head-titles");
-  titles.appendChild(el("div", "scan-title-main", "扫描本机 Claude 会话"));
+  titles.appendChild(el("div", "scan-title-main", "扫描本机会话"));
   titles.appendChild(
     el(
       "div",
       "scan-sub",
-      st.loading ? "正在查找本机所有 Claude Code 会话…" : "勾选想要导入的会话。导入后可在「Claude Code: Sessions」中打开、分组和归档；已导入的会话会标记「已导入」。",
+      st.loading ? "正在查找本机会话…" : "勾选想要导入的会话。导入后可在「会话管理」中打开、分组和归档；已导入的会话会标记「已导入」。",
     ),
   );
   const closeBtn = iconButton("close", "关闭", "scan-close");
@@ -1984,7 +1983,7 @@ function renderScanModal(): void {
 
   if (st.loading) {
     const body = el("div", "scan-state");
-    body.innerHTML = `<div class="spinner"></div><div>正在扫描本机 Claude 会话…</div><div class="scan-state-sub">读取 ~/.claude/projects 中的会话记录与 VS Code 会话元数据（只读）</div>`;
+    body.innerHTML = `<div class="spinner"></div><div>正在扫描本机会话…</div><div class="scan-state-sub">读取本地 Claude Code、Studio 会话和 VS Code 元数据</div>`;
     card.appendChild(body);
   } else if (st.error) {
     const body = el("div", "scan-state");
@@ -2100,6 +2099,8 @@ async function applyScannedImport(selected: ScannedSession[], result: ScanSessio
     if (s.projectPath) manager.sessionProjects[s.id] = normalizePath(s.projectPath);
   }
   manager.managedSessionIds = [...base];
+  // Importing for the first time can switch a legacy workspace to an explicit list.
+  for (const tab of state.sessionTabs.values()) rememberManagedSession(tab);
   manager.scannedAt = result.scannedAt;
   if (result.vscode) mergeVscodeMetadata(result.vscode);
   else {

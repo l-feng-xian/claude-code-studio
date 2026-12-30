@@ -1,3 +1,4 @@
+export type Provider = "claude" | "codex";
 export type PermissionMode = "auto" | "default" | "acceptEdits" | "plan" | "dontAsk" | "bypassPermissions";
 export type EffortLevel = "" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -38,7 +39,11 @@ export interface SessionTab {
   cwd?: string;
   title: string;
   customTitle?: boolean;
-  claudeSessionId?: string;
+  /** Stable Studio identity, also used as the Claude transcript id when present. */
+  conversationId?: string;
+  codexModel?: string;
+  codexEffort?: EffortLevel;
+  codexMode?: "plan" | "default";
   bookmarked: boolean;
   draft: string;
   attachments: Attachment[];
@@ -130,7 +135,7 @@ export interface PersistedState {
   activeProjectId: string | null;
   sessionScopePath?: string | null;
   sessionManager?: SessionManagerState;
-  sessionTabs: Array<Omit<SessionTab, "attachments" | "kind">>;
+  sessionTabs: Array<Omit<SessionTab, "attachments" | "kind"> & { claudeSessionId?: string }>;
   fileTabs: Array<Omit<FileTab, "kind">>;
   tabOrder: TabRef[];
   active: TabRef | null;
@@ -150,7 +155,7 @@ export interface SessionManagerState {
   importedFromVscode: boolean;
   importedAt: number | null;
   /**
-   * Session ids explicitly imported via "Scan local sessions" (plus sessions started in this app).
+   * Imported and app-created sessions. Drafts use the tab id until the first CLI init.
    * null means legacy mode (all sessions of the scope are shown), used for state saved before scanning existed.
    */
   managedSessionIds: string[] | null;
@@ -267,6 +272,7 @@ export interface ToolBlock {
 export type StepBlock = TextBlock | ThinkingBlock | ImageBlock | DocumentBlock | ToolBlock;
 
 export interface Step {
+  provider?: Provider | "snapshot";
   key: string;
   kind: "user" | "assistant" | "notice";
   timestamp: number;
@@ -440,6 +446,11 @@ export interface LiveState {
 
 
 export interface SessionRuntime {
+  provider?: Provider;
+  hasClaude?: boolean;
+  historyError?: boolean;
+  /** Retained until the CLI confirms the new turn, including async startup failures. */
+  pendingLaunch?: { uuid: string; text: string; attachments: Attachment[]; contextFiles: string[] };
   tabId: string;
   steps: Step[];
   stepByMsgId: Map<string, Step>;
@@ -512,8 +523,9 @@ export interface SessionRuntime {
   contextWindowReported?: boolean;
 }
 
-export interface ClaudeInfo {
+export interface CliInfo {
   found: boolean;
+  probeFailed?: boolean;
   path: string;
   version: string;
   error: string | null;

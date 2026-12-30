@@ -62,6 +62,7 @@ let diffStatsEl: HTMLElement;
 let pendingRevealKey: string | null = null;
 let pinnedPromptEl: HTMLElement | null = null;
 let focusView = getBoolSetting("focusView");
+let pinPrompt = getBoolSetting("pinPrompt");
 let inited = false;
 
 let stickToBottom = true;
@@ -160,7 +161,10 @@ export function initChat(): void {
   window.addEventListener("ccs-setting-changed", (ev) => {
     const key = (ev as CustomEvent).detail?.key;
     if (key === "focusView") applyFocusView(getBoolSetting("focusView"));
-    else if (key === "pinPrompt") updatePinnedPrompt();
+    else if (key === "pinPrompt") {
+      pinPrompt = getBoolSetting("pinPrompt");
+      updatePinnedPrompt();
+    }
   });
   scrollBottomBtn.innerHTML = ico("arrowDown");
   refsBtn.innerHTML = `<span class="refs-ico">${ico("refs")}</span><span class="refs-count" id="refs-count"></span>`;
@@ -239,12 +243,14 @@ export function initChat(): void {
 
   on("active", () => {
     // Remember where the outgoing session was reading.
-    if (lastRenderedTabId) {
+    if (lastRenderedTabId && state.sessionTabs.has(lastRenderedTabId)) {
       tabViews.set(lastRenderedTabId, { scrollTop: transcriptEl.scrollTop, stick: stickToBottom });
     }
     const tab = activeSessionTab();
     if (!tab) {
       teardownVirtualList();
+      lastRenderedTabId = null;
+      transcriptEl.replaceChildren();
       return;
     }
     const changed = lastRenderedTabId !== tab.id;
@@ -357,7 +363,7 @@ function updateHeaderCounts(tab: SessionTab, rt: SessionRuntime): void {
     tasksBtn.classList.toggle("has-refs", running > 0);
     tasksBtn.title = running
       ? `后台任务：${running} 个正在运行，点击查看`
-      : "后台任务：查看 Claude 在后台运行的命令与子代理";
+      : "后台任务：查看 助手在后台运行的命令与子代理";
   }
   if (replyBookmarksCountEl && replyBookmarksBtn) {
     const n = tab.bookmarks?.length || 0;
@@ -501,7 +507,7 @@ function rerenderActiveTranscript(): void {
 
 function updatePinnedPrompt(): void {
   if (!pinnedPromptEl) return;
-  if (!getBoolSetting("pinPrompt")) {
+  if (!pinPrompt) {
     pinnedPromptEl.hidden = true;
     return;
   }
@@ -771,7 +777,8 @@ function workingMetaText(tab: SessionTab, rt: SessionRuntime, now: number): stri
   const out = workingOutputTokens(rt);
   if (out > 0) parts.push(`↓ ${workingTokenCount(out)} tokens`);
   // The CLI names the thinking effort in the same parenthesis, e.g. "thinking with xhigh effort".
-  if (tab.effort) parts.push(`thinking with ${tab.effort} effort`);
+  const effort = rt.provider === "codex" ? tab.codexEffort : tab.effort;
+  if (effort) parts.push(`thinking with ${effort} effort`);
   return parts.length ? `(${parts.join(" · ")})` : "";
 }
 
@@ -801,7 +808,7 @@ function paintWorkingRow(row: HTMLElement, tab: SessionTab, rt: SessionRuntime):
   const tipEl = row.querySelector<HTMLElement>(".working-tip-text");
   if (verbEl) verbEl.textContent = workingVerbText(rt, pendingPermission);
   if (metaEl) metaEl.textContent = workingMetaText(tab, rt, now);
-  if (tipEl) tipEl.textContent = `Tip: ${WORKING_TIPS[workingState.tip]}`;
+  if (tipEl) tipEl.textContent = rt.provider === "codex" ? "Codex · 可在输入框追加指示" : `Tip: ${WORKING_TIPS[workingState.tip]}`;
   row.classList.toggle("waiting", pendingPermission);
 }
 
@@ -850,10 +857,10 @@ function getWindowTop(v: VList): number {
 
 function recomputeOffsets(v: VList): void {
   const n = v.steps.length;
-  const off = new Array<number>(n + 1);
+  const off = v.offsets;
+  off.length = n + 1;
   off[0] = 0;
   for (let i = 0; i < n; i++) off[i + 1] = off[i] + v.heights[i];
-  v.offsets = off;
   v.windowEl.style.height = `${off[n]}px`;
 }
 
@@ -1090,18 +1097,19 @@ function syncVirtualList(
   const anchor = !wantStick && targetScrollTop === null ? captureAnchor(v) : null;
 
   const cache = getTabHeights(tab.id);
-  if (cache.size > visible.length + 200) {
-    const liveKeys = new Set(visible.map((s) => s.key));
-    for (const key of [...cache.keys()]) if (!liveKeys.has(key)) cache.delete(key);
-  }
   const est = tabEstimates.get(tab.id);
-  if (est && est.size > visible.length + 200) {
-    const liveKeys = new Set(visible.map((s) => s.key));
-    for (const key of [...est.keys()]) if (!liveKeys.has(key)) est.delete(key);
-  }
   v.steps = visible;
-  v.indexByKey = new Map(visible.map((s, i) => [s.key, i]));
-  v.heights = visible.map((s) => cache.get(s.key) ?? estimateStepHeightCached(tab.id, s));
+  v.indexByKey.clear();
+  v.heights.length = visible.length;
+  for (let i = 0; i < visible.length; i++) {
+    const step = visible[i];
+    v.indexByKey.set(step.key, i);
+    v.heights[i] = cache.get(step.key) ?? estimateStepHeightCached(tab.id, step);
+  }
+  for (const entries of [cache, est]) {
+    if (!entries || entries.size <= visible.length + 200) continue;
+    for (const key of entries.keys()) if (!v.indexByKey.has(key)) entries.delete(key);
+  }
   recomputeOffsets(v);
   updateWorkingRow(v, tab, rt);
 
@@ -1215,11 +1223,11 @@ function renderEmptyState(tab: SessionTab): HTMLElement {
  */
 function insertBadgeInfo(step: Step): { text: string; cls: string } | null {
   if (step.kind !== "user") return null;
-  if (step.error === true) return { text: "未被 Claude 接收，已放回输入框", cls: "error" };
+  if (step.error === true) return { text: "未被 助手接收，已放回输入框", cls: "error" };
   if (!step.inserted) return null;
   if (step.held) {
     return step.queuedAck
-      ? { text: "已进入队列，Claude 会在下一步处理", cls: "held" }
+      ? { text: "已进入队列，助手会在下一步处理", cls: "held" }
       : { text: "正在插入当前任务…", cls: "held" };
   }
   return { text: "已插入当前任务", cls: "done" };
@@ -1533,7 +1541,7 @@ function collectReferences(rt: SessionRuntime, tab: SessionTab, project?: Projec
   const web: RefItem[] = [];
   const fileMap = new Map<string, RefItem>();
   const toolCounts = new Map<string, number>();
-  const claudeMd = claudeMdForProject(tab, project);
+  const claudeMd = rt.provider === "codex" ? null : claudeMdForProject(tab, project);
   if (claudeMd) {
     context.push({ key: "ctx:claude-md", label: "CLAUDE.md", detail: "项目记忆 · 自动加载", stepKey: "", path: claudeMd });
   }
@@ -1715,7 +1723,7 @@ function openRefsPopover(): void {
   const panel = el("div", "refs-panel");
   const head = el("div", "refs-head");
   head.appendChild(el("div", "refs-title", "Agent 引用与调用"));
-  head.appendChild(el("div", "refs-sub", "当前会话中 Claude 使用的上下文、文件、技能、子代理与 MCP 工具 · 点击条目可定位到对应步骤"));
+  head.appendChild(el("div", "refs-sub", "当前会话中 助手使用的上下文、文件、技能、子代理与 MCP 工具 · 点击条目可定位到对应步骤"));
   panel.appendChild(head);
   const body = el("div", "refs-body scroll");
 
@@ -1779,7 +1787,7 @@ function openRefsPopover(): void {
         extBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           closePopover();
-          void import("./backend").then((m) => m.api.openExternalUrl(item.url!)).catch(() => {});
+          void api.openExternalUrl(item.url!).catch(() => {});
         });
         row.appendChild(extBtn);
       }
@@ -1813,7 +1821,7 @@ function openRefsPopover(): void {
 
   if (!body.children.length) {
     const empty = el("div", "refs-empty");
-    empty.textContent = "当前会话中 Claude 还没有引用文件、技能、子代理或 MCP 工具。";
+    empty.textContent = "当前会话中 助手还没有引用文件、技能、子代理或 MCP 工具。";
     body.appendChild(empty);
   }
   panel.appendChild(body);
@@ -2404,7 +2412,7 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   if (tool === "ExitPlanMode") title.textContent = "计划已就绪，等待你的确认";
   else if (tool === "EnterPlanMode") title.textContent = "Claude 想先进入计划模式";
   else if (tool === "AskUserQuestion") title.textContent = "Claude 需要你的回答";
-  else title.textContent = `Claude 请求使用 ${toolLabel(tool)}`;
+  else title.textContent = `${rt.provider === "codex" ? "Codex" : "Claude"} 请求使用 ${toolLabel(tool)}`;
   const sub = el("div", "perm-sub");
   if (tool === "ExitPlanMode") sub.textContent = "接受后将退出计划模式并开始修改文件";
   else if (tool === "AskUserQuestion") sub.textContent = "选择下面的选项来回答，Claude 会据此继续";
@@ -2457,7 +2465,8 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   // Tool-specific previews
   const preview = el("div", "perm-preview");
   if (tool === "Bash" || tool === "PowerShell") {
-    const pre = el("pre", "perm-code", String(input.command ?? ""));
+    const details = rt.provider === "codex" ? [input.command, input.cwd, input.network && JSON.stringify(input.network)].filter(Boolean).join("\n") : input.command;
+    const pre = el("pre", "perm-code", String(details ?? ""));
     preview.appendChild(pre);
   } else if (tool === "Edit" || tool === "MultiEdit") {
     const p = resolveInputPath(input, project);
@@ -2514,7 +2523,7 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
     }
     ev.stopPropagation();
   });
-  footer.appendChild(reasonInput);
+  if (rt.provider !== "codex") footer.appendChild(reasonInput);
 
   const actions = el("div", "perm-actions");
   const denyBtn = el("button", "btn btn-ghost perm-deny");
@@ -2869,7 +2878,7 @@ function openBookmarksPanel(anchor: HTMLElement): void {
   head.appendChild(el("span", "side-panel-count", list.length ? `${list.length} 条` : ""));
   panel.appendChild(head);
   if (!list.length) {
-    panel.appendChild(el("div", "side-panel-empty", "还没有收藏的回复。把鼠标移到 Claude 的回复上，点击书签图标即可收藏，方便随时回看。"));
+    panel.appendChild(el("div", "side-panel-empty", "还没有收藏的回复。把鼠标移到 助手的回复上，点击书签图标即可收藏，方便随时回看。"));
   } else {
     const wrap = el("div", "bm-list");
     for (const bm of [...list].sort((a, b) => b.at - a.at)) {
@@ -2902,7 +2911,7 @@ function openBookmarksPanel(anchor: HTMLElement): void {
 async function revealBookmark(tab: SessionTab, bm: ResponseBookmark): Promise<void> {
   closePopover();
   const rt = getRuntime(tab.id);
-  if (!rt.historyLoaded && tab.claudeSessionId) await loadHistory(tab);
+  if (!rt.historyLoaded && tab.conversationId) await loadHistory(tab);
   const step =
     (bm.messageId ? rt.steps.find((s) => s.kind === "assistant" && s.messageId === bm.messageId) : undefined) ||
     rt.steps.find((s) => s.key === bm.key);
@@ -3021,7 +3030,7 @@ function openChangesPanel(anchor: HTMLElement): void {
   }
   panel.appendChild(head);
   if (!files.length) {
-    panel.appendChild(el("div", "side-panel-empty", "本次会话还没有修改文件。Claude 通过 Edit / Write / MultiEdit 等工具改动的文件会汇总在这里，点击即可查看改动。"));
+    panel.appendChild(el("div", "side-panel-empty", "本次会话还没有修改文件。助手通过 Edit / Write / MultiEdit 等工具改动的文件会汇总在这里，点击即可查看改动。"));
   } else {
     const list = el("div", "change-list");
     for (const f of files) {
@@ -3095,7 +3104,7 @@ function userStepPlainText(step: Step): string {
 
 function openRewindDialog(tab: SessionTab, rt: SessionRuntime, step: Step): void {
   if (rt.running) {
-    toast("Claude 仍在工作，请等本轮结束后再回退", "info", 2400);
+    toast("助手仍在工作，请等本轮结束后再回退", "info", 2400);
     return;
   }
   const subject = userStepPlainText(step).replace(/\s+/g, " ").trim();
@@ -3128,7 +3137,7 @@ function openRewindDialog(tab: SessionTab, rt: SessionRuntime, step: Step): void
   const convTexts = el("span", "rewind-opt-texts");
   const convDesc = el("span", "rewind-opt-desc", "新会话里只保留到这条消息为止的对话；原会话及之后的消息保持不变。");
   convTexts.append(el("span", "rewind-opt-label", "回退对话到这条消息（在新会话中继续）"), convDesc);
-  const canConv = !!tab.claudeSessionId;
+  const canConv = !!tab.conversationId;
   cbConv.disabled = !canConv;
   cbConv.checked = canConv;
   if (!canConv) convDesc.textContent = "会话还没有保存到本地，无法回退对话。";

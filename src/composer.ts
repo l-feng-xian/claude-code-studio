@@ -20,7 +20,8 @@ import {
   toForward,
 } from "./state";
 import type { Attachment, EffortLevel, PermissionMode, SessionTab } from "./types";
-import { confirmDialog, isPopoverOpen, openLightbox, openPopover, closePopover } from "./ui";
+import { currentProvider } from "./handoff";
+import { promptTextDialog, confirmDialog, isPopoverOpen, openLightbox, openPopover, closePopover } from "./ui";
 import {
   MAX_ATTACHMENTS,
   MAX_PDF_ATTACHMENT_BYTES,
@@ -155,17 +156,28 @@ export const MODES: Array<{ value: PermissionMode; label: string; desc: string; 
   { value: "bypassPermissions", label: "Bypass permissions", desc: "跳过所有权限检查，Claude 可执行任意命令（谨慎使用）", icon: "alert", danger: true },
 ];
 
-function modeInfo(mode: PermissionMode) {
-  return MODES.find((m) => m.value === mode) || MODES[0];
+const CODEX_MODES: typeof MODES = [
+  { value: "default", label: "工作区写入", desc: "允许在工作区内修改文件，超出沙箱范围时可请求批准", icon: "edit" },
+  { value: "plan", label: "只读", desc: "使用只读沙箱，禁止请求提升权限", icon: "shield" },
+];
+
+function modeInfo(tab: SessionTab) {
+  if (currentProvider(getRuntime(tab.id)) === "codex")
+    return CODEX_MODES.find(m => m.value === tab.codexMode) || CODEX_MODES[0];
+  return MODES.find((m) => m.value === tab.mode) || MODES[0];
 }
 
 function modelLabel(tab: SessionTab, rt: ReturnType<typeof getRuntime>): string {
+  if (currentProvider(rt) === "codex") {
+    const model = tab.codexModel || (rt.provider === "codex" && rt.effectiveModel);
+    return ["Codex", model !== "Codex" && model, EFFORT_LABEL[tab.codexEffort || ""]].filter(Boolean).join(" · ");
+  }
   let name: string;
   if (tab.model) {
     const m = MODELS.find((x) => x.value === tab.model);
     name = m ? m.label : tab.model;
   } else {
-    name = rt.effectiveModel || "默认";
+    name = (rt.provider === "claude" && rt.effectiveModel) || "默认";
   }
   const eff = EFFORT_LABEL[tab.effort] || "";
   return eff ? `${name} ${eff}` : name;
@@ -204,7 +216,7 @@ export function initComposer(): void {
   // The context ring is a button: clicking it asks Claude to compact the conversation (/compact).
   const requestCompact = () => {
     const tab = activeSessionTab();
-    if (!tab || composerContext.hidden) return;
+    if (!tab || composerContext.hidden || currentProvider(getRuntime(tab.id)) === "codex") return;
     const rt = getRuntime(tab.id);
     if (rt.historyLoading) return;
     const wasRunning = rt.running;
@@ -363,7 +375,7 @@ export function syncComposer(forceBind = false): void {
   renderAttachments(tab);
   // The session page takes the colour of the current permission mode (see chat.css).
   const sessionView = document.getElementById("session-view");
-  if (sessionView && sessionView.dataset.mode !== tab.mode) sessionView.dataset.mode = tab.mode;
+  if (sessionView) sessionView.dataset.mode = modeInfo(tab).value;
   updateModelChip();
   updateContextChip(tab, rt);
   updateModeChip(tab);
@@ -373,12 +385,9 @@ export function syncComposer(forceBind = false): void {
   btnStop.hidden = !rt.running;
   btnStop.disabled = false;
   btnSend.innerHTML = ico("send");
-  btnSend.title = rt.running ? "插入发送（消息会立即送达正在工作的 Claude）" : "发送 (Enter)";
+  btnSend.title = rt.running ? "插入发送（消息会送达当前任务）" : "发送 (Enter)";
   btnSend.setAttribute("aria-label", rt.running ? "插入发送" : "发送");
   btnSend.classList.remove("stop");
-  textarea.placeholder = rt.running
-    ? "Claude 正在处理… 输入内容后按 Enter 将直接插入当前任务"
-    : "给 Claude 分配任务…  (/ 命令 · @ 文件 · Enter 发送 · Shift+Enter 换行)";
   updatePrediction(tab);
 }
 
@@ -400,6 +409,8 @@ function refreshSendEnabled(): void {
 
 function updateContextChip(tab: SessionTab, rt: ReturnType<typeof getRuntime>): void {
   if (!composerContext) return;
+  const codex = currentProvider(rt) === "codex";
+  if (rt.provider && currentProvider(rt) !== rt.provider) { composerContext.hidden = true; return; }
   const u = rt.usage;
   const threshold = getContextUsageThreshold();
   const pct = u.contextWindow > 0 ? Math.min(100, Math.round((u.contextUsed / u.contextWindow) * 100)) : 0;
@@ -408,12 +419,12 @@ function updateContextChip(tab: SessionTab, rt: ReturnType<typeof getRuntime>): 
     const level = contextLevel(pct);
     composerContext.hidden = false;
     composerContext.innerHTML = `<span class="ctx-ring" style="--pct:${pct}"></span><span class="ctx-pct">${pct}%</span>`;
-    composerContext.title = `上下文窗口占用：${pct}%\n${formatTokens(u.contextUsed)} / ${formatTokens(u.contextWindow)} tokens\n累计费用：${u.costUsd.toFixed(4)}\n点击立即压缩上下文（/compact）`;
+    composerContext.title = codex ? `上下文窗口占用：${pct}%\n${formatTokens(u.contextUsed)} / ${formatTokens(u.contextWindow)} tokens` : `上下文窗口占用：${pct}%\n${formatTokens(u.contextUsed)} / ${formatTokens(u.contextWindow)} tokens\n累计费用：${u.costUsd.toFixed(4)}\n点击立即压缩上下文（/compact）`;
     // The one place context usage is shown: amber from 70%, red from 85%, as claude-hud colours its bar.
     composerContext.classList.toggle("warn", level === "warn");
     composerContext.classList.toggle("high", level === "crit");
-    composerContext.setAttribute("role", "button");
-    composerContext.tabIndex = 0;
+    composerContext.setAttribute("role", codex ? "status" : "button");
+    composerContext.tabIndex = codex ? -1 : 0;
   } else {
     composerContext.hidden = true;
     composerContext.replaceChildren();
@@ -422,6 +433,9 @@ function updateContextChip(tab: SessionTab, rt: ReturnType<typeof getRuntime>): 
 }
 
 function predictionPlaceholder(rt: ReturnType<typeof getRuntime> | undefined): string {
+  if (currentProvider(rt) === "codex") return rt?.running
+    ? "Codex 正在处理… 按 Enter 追加指示"
+    : "给 Codex 分配任务…  (@ 文件 · Enter 发送 · Shift+Enter 换行)";
   return rt?.running
     ? "Claude 正在处理… 输入内容后按 Enter 将直接插入当前任务"
     : "给 Claude 分配任务…  (/ 命令 · @ 文件 · Enter 发送 · Shift+Enter 换行)";
@@ -430,7 +444,7 @@ function predictionPlaceholder(rt: ReturnType<typeof getRuntime> | undefined): s
 function updatePrediction(tab: SessionTab | null): void {
   if (!predictionGhost) return;
   const rt = tab ? getRuntime(tab.id) : undefined;
-  const suggestion = tab && rt && !rt.running && textarea.value === "" ? rt.suggestion : null;
+  const suggestion = tab && rt && currentProvider(rt) === "claude" && !rt.running && textarea.value === "" ? rt.suggestion : null;
   if (suggestion) {
     predictionText.textContent = suggestion;
     predictionGhost.hidden = false;
@@ -448,7 +462,7 @@ function acceptPrediction(): void {
   if (!tab) return;
   const rt = getRuntime(tab.id);
   const suggestion = rt.suggestion;
-  if (!suggestion || textarea.value !== "") return;
+  if (currentProvider(rt) === "codex" || !suggestion || textarea.value !== "") return;
   rt.suggestion = null;
   textarea.value = suggestion;
   tab.draft = suggestion;
@@ -475,9 +489,11 @@ function updateModelChip(): void {
 }
 
 function updateModeChip(tab: SessionTab): void {
-  const info = modeInfo(tab.mode);
+  const info = modeInfo(tab);
   btnMode.className = `chip-btn mode-chip mode-${info.value}`;
   btnMode.innerHTML = `${ico(info.icon)}<span class="chip-text">${info.label}</span>`;
+  const rt = getRuntime(tab.id);
+  btnMode.disabled = rt.running && rt.provider === "codex";
   btnMode.title = `权限模式：${info.label} — ${info.desc}`;
 }
 
@@ -609,7 +625,7 @@ function renderContextChips(tab: SessionTab | null): void {
   }
   chipsRow.replaceChildren();
   const project = projectById(tab.projectId);
-  if (project) {
+  if (project && currentProvider(getRuntime(tab.id)) === "claude") {
     const base = sessionCwd(tab) || project.path;
     const has = hasClaudeMdAt(base);
     if (has === null) {
@@ -721,7 +737,7 @@ async function submit(): Promise<void> {
   if (!text && !tab.attachments.length && !(tab.contextFiles?.length ?? 0)) return;
   closeTriggerMenu();
   closePopover();
-  if (tab.claudeSessionId && !rt.historyLoaded) {
+  if (tab.conversationId && !rt.historyLoaded) {
     if (rt.historyLoading) {
       toast("正在载入历史记录，请稍候再发送", "info", 1600);
       return;
@@ -1089,7 +1105,7 @@ function updateTriggerMenu(): void {
   }
   // Slash: the whole input starts with "/" and has no whitespace yet.
   const slash = /^\/([^\s]*)$/.exec(value);
-  if (slash) {
+  if (slash && currentProvider(getRuntime(tab.id)) === "claude") {
     const query = slash[1];
     const items = slashItems(query, tab);
     openTriggerMenu({ kind: "slash", query, start: 0, end: value.length, items, active: 0, loading: false, token: 0 });
@@ -1349,9 +1365,18 @@ function openModelMenu(): void {
     menu.appendChild(b);
   };
 
-  section("模型");
-  for (const m of MODELS) {
-    const desc = m.value === "" && rt.effectiveModel ? `${m.desc}（当前：${rt.effectiveModel}）` : m.desc;
+  const codex = currentProvider(rt) === "codex";
+  section(codex ? "Codex 模型" : "模型");
+  if (codex) {
+    item({ title: "跟随设置", desc: "使用 Codex CLI 配置的默认模型", selected: !tab.codexModel,
+      disabled: rt.running, onClick: () => changeModel(tab, "") });
+    item({ title: tab.codexModel || "指定模型…", desc: "输入当前账号可用的模型 ID", selected: !!tab.codexModel,
+      disabled: rt.running, onClick: async () => {
+        const model = await promptTextDialog({ title: "Codex 模型 ID", value: tab.codexModel });
+        if (model?.trim()) changeModel(tab, model.trim());
+      } });
+  } else for (const m of MODELS) {
+    const desc = m.value === "" && rt.provider === "claude" && rt.effectiveModel ? `${m.desc}（当前：${rt.effectiveModel}）` : m.desc;
     item({
       title: m.label,
       desc,
@@ -1362,10 +1387,11 @@ function openModelMenu(): void {
   menu.appendChild(Object.assign(document.createElement("div"), { className: "menu-sep" }));
   section(rt.running ? "推理强度（当前任务结束后可调整）" : "推理强度（Effort）");
   for (const e of EFFORTS) {
+    if (codex && e.value === "max") continue;
     item({
       title: e.label,
-      desc: e.desc,
-      selected: tab.effort === e.value,
+      desc: codex && !e.value ? "由 Codex 决定" : e.desc,
+      selected: (codex ? tab.codexEffort || "" : tab.effort) === e.value,
       disabled: rt.running,
       onClick: () => changeEffort(tab, e.value),
     });
@@ -1385,10 +1411,11 @@ async function openModeMenu(): Promise<void> {
   head.className = "menu-section";
   head.textContent = "权限模式";
   menu.appendChild(head);
-  for (const m of MODES) {
+  const selected = modeInfo(tab).value;
+  for (const m of currentProvider(getRuntime(tab.id)) === "codex" ? CODEX_MODES : MODES) {
     const b = document.createElement("button");
     b.type = "button";
-    b.className = `menu-item mode-item${m.value === tab.mode ? " selected" : ""}${m.danger ? " danger" : ""}`;
+    b.className = `menu-item mode-item${m.value === selected ? " selected" : ""}${m.danger ? " danger" : ""}`;
     const ic = document.createElement("span");
     ic.className = `mi-icon mode-ico mode-${m.value}`;
     ic.innerHTML = ico(m.icon);
@@ -1403,11 +1430,11 @@ async function openModeMenu(): Promise<void> {
     body.append(t, d);
     const check = document.createElement("span");
     check.className = "mi-check";
-    check.innerHTML = m.value === tab.mode ? ico("check") : "";
+    check.innerHTML = m.value === selected ? ico("check") : "";
     b.append(ic, body, check);
     b.addEventListener("click", async () => {
       closePopover();
-      if (m.value === tab.mode) return;
+      if (m.value === selected) return;
       if (m.value === "bypassPermissions") {
         const ok = await confirmDialog({
           title: "启用 Bypass permissions？",

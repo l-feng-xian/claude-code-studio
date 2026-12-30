@@ -8,8 +8,9 @@ import "./styles/gitgraph.css";
 import "./styles/hud.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type UpdateCheckResult, type UpdatePullResult } from "./backend";
+import { openAppSettings } from "./settingsPanel";
 import { initChat, resetRenderedTab, updateHeader } from "./chat";
-import { MODES, focusComposer, initComposer } from "./composer";
+import { focusComposer, initComposer } from "./composer";
 import { resolveFileRef, sessionRefContext } from "./fileref";
 import { initHud } from "./hud";
 import { WIN_ICONS, fileIcon, ico } from "./icons";
@@ -39,6 +40,7 @@ import {
   normalizePath,
   on,
   projectById,
+  rememberManagedSession,
   scheduleSave,
   state,
   toast,
@@ -53,16 +55,8 @@ import {
   refreshTabs,
 } from "./tabs";
 import type { FileTab, HistorySession, PersistedState, Project, SessionTab } from "./types";
-import {
-  CONTEXT_THRESHOLDS,
-  getBoolSetting,
-  getContextUsageThreshold,
-  getInitialPermissionMode,
-  setBoolSetting,
-  setContextUsageThreshold,
-  setInitialPermissionMode,
-} from "./settings";
-import { closePopover, initUI, isPopoverOpen, openMenuAt, openPopover } from "./ui";
+import { getBoolSetting, getProvider, providerLabel, setBoolSetting } from "./settings";
+import { closePopover, initUI, openMenuAt, openPopover } from "./ui";
 import { formatRelative, truncate } from "./util";
 
 /* ------------------------------------------------------------------ */
@@ -78,9 +72,9 @@ async function boot(): Promise<void> {
       console.warn("load state failed", err);
       return null;
     }),
-    api.claudeInfo().catch((err) => ({ found: false, path: "", version: "", error: String(err) })),
+    api.cliInfo(getProvider()).catch((err) => ({ found: false, probeFailed: true, path: "", version: "", error: String(err) })),
   ]);
-  state.claudeInfo = info;
+  state.cliInfo = info;
 
   let firstRun = false;
   if (persisted && typeof persisted === "object") {
@@ -143,7 +137,7 @@ async function boot(): Promise<void> {
     activateTab(savedActive);
     if (savedActive.kind === "session") {
       const tab = state.sessionTabs.get(savedActive.id);
-      if (tab && tab.claudeSessionId) void loadHistory(tab);
+      if (tab && tab.conversationId) void loadHistory(tab);
     }
   } else if (state.tabOrder.length) {
     activateTab(state.tabOrder[state.tabOrder.length - 1]);
@@ -198,7 +192,7 @@ function applyUpdateBadge(): void {
   } else {
     badge?.remove();
     btn.classList.remove("has-update");
-    btn.title = "应用设置（通知 / 阅读 / 初始权限模式）";
+    btn.title = "应用设置（编程助手 / 环境检查 / 版本与更新 / 界面与通知）";
   }
 }
 
@@ -261,7 +255,7 @@ async function pullUpdate(): Promise<void> {
 }
 
 /** The "版本与更新" block at the bottom of the app settings panel. */
-function addUpdateSection(group: HTMLElement): void {
+function addUpdateSection(group: HTMLElement): () => void {
   const box = document.createElement("div");
   box.className = "settings-update";
   group.appendChild(box);
@@ -274,10 +268,10 @@ function addUpdateSection(group: HTMLElement): void {
     head.className = "settings-update-head";
     const title = document.createElement("div");
     title.className = "settings-label";
-    title.textContent = "当前版本";
+    title.textContent = "Claude Code Studio";
     const ver = document.createElement("div");
     ver.className = "settings-update-ver";
-    ver.textContent = `v${info?.current || "1.0.0"}`;
+    ver.textContent = info?.current ? `v${info.current}` : "版本未知";
     head.append(title, ver);
     box.appendChild(head);
 
@@ -367,10 +361,11 @@ function addUpdateSection(group: HTMLElement): void {
       notes.textContent = info.notes.trim().slice(0, 240);
       box.appendChild(notes);
     }
-    box.appendChild(actions);
+    head.appendChild(actions);
   };
   renderUpdateSection();
   void checkForUpdate();
+  return () => { renderUpdateSection = null; };
 }
 
 function applyPersisted(p: PersistedState): void {
@@ -412,7 +407,10 @@ function applyPersisted(p: PersistedState): void {
       cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : undefined,
       title: raw.title || "新会话",
       customTitle: raw.customTitle,
-      claudeSessionId: raw.claudeSessionId,
+      conversationId: raw.conversationId || raw.claudeSessionId,
+      codexModel: raw.codexModel,
+      codexMode: raw.codexMode,
+      codexEffort: raw.codexEffort,
       bookmarked: !!raw.bookmarked,
       draft: typeof raw.draft === "string" ? raw.draft : "",
       attachments: [],
@@ -441,6 +439,7 @@ function applyPersisted(p: PersistedState): void {
         : undefined,
     };
     state.sessionTabs.set(tab.id, tab);
+    rememberManagedSession(tab);
   }
   const files = Array.isArray(p.fileTabs) ? p.fileTabs : [];
   for (const raw of files) {
@@ -770,328 +769,6 @@ function applyReadingClasses(): void {
   document.getElementById("btn-focus-view")?.classList.toggle("active", getBoolSetting("focusView"));
 }
 
-function openAppSettings(anchor: HTMLElement): void {
-  if (isPopoverOpen(anchor)) {
-    closePopover();
-    return;
-  }
-  // A fixed header + a scrollable body of grouped cards, so the panel stays usable on a
-  // small window (nothing is cut off; the long list scrolls inside the body).
-  const panel = document.createElement("div");
-  panel.className = "settings-panel";
-
-  const head = document.createElement("div");
-  head.className = "settings-head";
-  const headIco = document.createElement("span");
-  headIco.className = "settings-head-ico";
-  headIco.innerHTML = ico("gear");
-  const headTexts = document.createElement("div");
-  headTexts.className = "settings-head-texts";
-  const headTitle = document.createElement("div");
-  headTitle.className = "settings-head-title";
-  headTitle.textContent = "应用设置";
-  const headSub = document.createElement("div");
-  headSub.className = "settings-head-sub";
-  headSub.textContent = "偏好修改即时生效并自动保存";
-  headTexts.append(headTitle, headSub);
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.className = "settings-close";
-  closeBtn.title = "关闭";
-  closeBtn.setAttribute("aria-label", "关闭设置");
-  closeBtn.innerHTML = ico("close");
-  closeBtn.addEventListener("click", () => closePopover());
-  head.append(headIco, headTexts, closeBtn);
-  panel.appendChild(head);
-
-  const body = document.createElement("div");
-  body.className = "settings-body";
-  panel.appendChild(body);
-
-  const addGroup = (title: string): HTMLElement => {
-    const group = document.createElement("section");
-    group.className = "settings-group";
-    const t = document.createElement("div");
-    t.className = "settings-group-title";
-    t.textContent = title;
-    group.appendChild(t);
-    body.appendChild(group);
-    return group;
-  };
-  const addToggle = (
-    parent: HTMLElement,
-    key: "systemNotifications" | "focusView" | "pinPrompt" | "showTimestamps",
-    icon: string,
-    tone: string,
-    label: string,
-    desc: string,
-  ) => {
-    const row = document.createElement("label");
-    row.className = "settings-row is-clickable";
-    const ic = document.createElement("span");
-    ic.className = `settings-row-ico tone-${tone}`;
-    ic.innerHTML = ico(icon);
-    const texts = document.createElement("span");
-    texts.className = "settings-texts";
-    const l = document.createElement("span");
-    l.className = "settings-label";
-    l.textContent = label;
-    const d = document.createElement("span");
-    d.className = "settings-desc";
-    d.textContent = desc;
-    texts.append(l, d);
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.className = "switch";
-    cb.checked = getBoolSetting(key);
-    cb.setAttribute("aria-label", label);
-    cb.addEventListener("change", () => setBoolSetting(key, cb.checked));
-    row.append(ic, texts, cb);
-    parent.appendChild(row);
-  };
-
-  const readGroup = addGroup("界面与阅读");
-  addToggle(
-    readGroup,
-    "systemNotifications",
-    "bell",
-    "blue",
-    "系统通知",
-    "任务完成或需要确认、回答、审阅计划时发送系统通知，点击通知可定位到对应会话",
-  );
-  addToggle(readGroup, "focusView", "eye", "purple", "专注视图", "折叠工具调用与活动行，只突出你的提问和 Claude 的回复；点击单个工具行仍可展开");
-  addToggle(readGroup, "pinPrompt", "pin", "green", "置顶提问", "向上滚动查看回复时，在会话顶部固定显示当前提问，点击可回到提问位置");
-  addToggle(readGroup, "showTimestamps", "clock", "amber", "显示消息时间戳", "在消息旁显示发送时间");
-
-  const sessionGroup = addGroup("会话与上下文");
-  addContextThresholdSetting(sessionGroup);
-  const consumeEscape = addPermissionModeSetting(sessionGroup);
-  const updateGroup = addGroup("版本与更新");
-  addUpdateSection(updateGroup);
-
-  openPopover(anchor, panel, {
-    align: "start",
-    placement: "top",
-    width: 360,
-    className: "app-settings-popover",
-    // Escape first closes the open mode list; a second Escape closes the settings.
-    onEscape: consumeEscape,
-    onClose: () => {
-      renderUpdateSection = null;
-    },
-  });
-}
-
-/**
- * "上下文占比显示阈值": the usage ring next to the composer's «+» only appears once usage
- * passes this share of the window (always / 30% / 50% / 70%). Clicking the ring compacts.
- */
-function addContextThresholdSetting(group: HTMLElement): void {
-  const row = document.createElement("div");
-  row.className = "settings-row is-stack";
-  const top = document.createElement("div");
-  top.className = "settings-row-top";
-  const ic = document.createElement("span");
-  ic.className = "settings-row-ico tone-amber";
-  ic.innerHTML = ico("sliders");
-  const texts = document.createElement("div");
-  texts.className = "settings-texts";
-  const label = document.createElement("div");
-  label.className = "settings-label";
-  label.textContent = "上下文占比显示阈值";
-  const desc = document.createElement("div");
-  desc.className = "settings-desc";
-  desc.textContent = "上下文占用超过该比例后才显示圆环；点击圆环可立即压缩上下文（/compact）";
-  texts.append(label, desc);
-  top.append(ic, texts);
-  const seg = document.createElement("div");
-  seg.className = "seg-control";
-  seg.setAttribute("role", "group");
-  seg.setAttribute("aria-label", "上下文占比显示阈值");
-  for (const v of CONTEXT_THRESHOLDS) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = `seg-btn${getContextUsageThreshold() === v ? " active" : ""}`;
-    b.textContent = v === 0 ? "总是显示" : `${v}%`;
-    b.title = v === 0 ? "达到任何占比都显示" : `上下文占用达到 ${v}% 时显示`;
-    b.addEventListener("click", () => {
-      setContextUsageThreshold(v);
-      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
-    });
-    seg.appendChild(b);
-  }
-  row.append(top, seg);
-  group.appendChild(row);
-}
-
-/**
- * "新会话初始权限模式": a select in the app's own style. Each mode shows its icon
- * and what it means, the current one is ticked. Returns the handler that closes
- * the list when it is open.
- */
-function addPermissionModeSetting(group: HTMLElement): () => boolean {
-  // Manual is the default, so it leads; the rest keep the composer's order.
-  const modes = [...MODES].sort((a, b) => (a.value === "default" ? -1 : b.value === "default" ? 1 : 0));
-  const row = document.createElement("div");
-  row.className = "settings-row is-stack";
-
-  const top = document.createElement("div");
-  top.className = "settings-row-top";
-  const rowIco = document.createElement("span");
-  rowIco.className = "settings-row-ico";
-  const texts = document.createElement("div");
-  texts.className = "settings-texts";
-  const label = document.createElement("label");
-  label.className = "settings-label";
-  label.textContent = "新会话初始权限模式";
-  const desc = document.createElement("div");
-  desc.className = "settings-desc";
-  desc.textContent = "新建会话时使用的权限模式，不影响已有会话";
-  texts.append(label, desc);
-  top.append(rowIco, texts);
-
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "settings-select";
-  btn.setAttribute("aria-haspopup", "listbox");
-  btn.setAttribute("aria-expanded", "false");
-  let panel: HTMLElement | null = null;
-  let detachPanel: (() => void) | null = null;
-
-  const current = () => modes.find((m) => m.value === getInitialPermissionMode()) || modes[0];
-  const renderValue = (): void => {
-    const m = current();
-    rowIco.className = `settings-row-ico mode-ico mode-${m.value}`;
-    rowIco.innerHTML = ico(m.icon);
-    const ic = document.createElement("span");
-    ic.className = `ss-ico mode-ico mode-${m.value}`;
-    ic.innerHTML = ico(m.icon);
-    const name = document.createElement("span");
-    name.className = "ss-label";
-    name.textContent = m.label;
-    const chev = document.createElement("span");
-    chev.className = "ss-chev";
-    chev.innerHTML = ico("chevronDown");
-    btn.replaceChildren(ic, name, chev);
-    btn.title = m.desc;
-  };
-  const closePanel = (refocus: boolean): void => {
-    if (!panel) return;
-    detachPanel?.();
-    detachPanel = null;
-    panel.remove();
-    panel = null;
-    btn.setAttribute("aria-expanded", "false");
-    btn.classList.remove("open");
-    if (refocus) btn.focus();
-  };
-  const choose = (m: (typeof modes)[number]): void => {
-    closePanel(true);
-    if (m.value === getInitialPermissionMode()) return;
-    setInitialPermissionMode(m.value);
-    renderValue();
-    toast(`新会话初始权限模式：${m.label}`, "info", 1800);
-  };
-  const openPanel = (): void => {
-    const pop = btn.closest<HTMLElement>(".popover");
-    if (!pop) return;
-    panel = document.createElement("div");
-    panel.className = "settings-select-panel";
-    panel.setAttribute("role", "listbox");
-    panel.setAttribute("aria-label", "新会话初始权限模式");
-    const list = panel;
-    const selected = getInitialPermissionMode();
-    modes.forEach((m) => {
-      const o = document.createElement("button");
-      o.type = "button";
-      o.className = `ss-option${m.value === selected ? " selected" : ""}${m.danger ? " danger" : ""}`;
-      o.setAttribute("role", "option");
-      o.setAttribute("aria-selected", m.value === selected ? "true" : "false");
-      const ic = document.createElement("span");
-      ic.className = `ss-ico mode-ico mode-${m.value}`;
-      ic.innerHTML = ico(m.icon);
-      const body = document.createElement("span");
-      body.className = "ss-body";
-      const title = document.createElement("span");
-      title.className = "ss-title";
-      title.textContent = m.value === "default" ? `${m.label}（默认）` : m.label;
-      const d = document.createElement("span");
-      d.className = "ss-desc";
-      d.textContent = m.desc;
-      body.append(title, d);
-      const check = document.createElement("span");
-      check.className = "ss-check";
-      check.innerHTML = m.value === selected ? ico("check") : "";
-      o.append(ic, body, check);
-      o.addEventListener("click", () => choose(m));
-      o.addEventListener("pointerenter", () => o.focus({ preventScroll: true }));
-      list.appendChild(o);
-    });
-    // The list is fixed to the viewport, so it is never clipped by the scrollable body or
-    // carried away when the body scrolls; it opens directly below its trigger, or above it
-    // when there is more room there.
-    pop.appendChild(panel);
-    const br = btn.getBoundingClientRect();
-    const margin = 8;
-    const width = Math.round(Math.min(Math.max(br.width, 240), window.innerWidth - margin * 2));
-    panel.style.width = `${width}px`;
-    const maxH = Math.max(120, window.innerHeight - margin * 2);
-    panel.style.maxHeight = `${maxH}px`;
-    panel.style.overflowY = "auto";
-    const ph = panel.offsetHeight;
-    let top = br.bottom + 6;
-    if (top + ph > window.innerHeight - margin) top = br.top - ph - 6;
-    top = Math.max(margin, Math.min(top, window.innerHeight - ph - margin));
-    const left = Math.max(margin, Math.min(Math.round(br.left), window.innerWidth - width - margin));
-    panel.style.left = `${left}px`;
-    panel.style.top = `${Math.round(top)}px`;
-    btn.setAttribute("aria-expanded", "true");
-    btn.classList.add("open");
-    panel.addEventListener("keydown", (ev) => {
-      const opts = [...list.querySelectorAll<HTMLElement>(".ss-option")];
-      const idx = opts.indexOf(document.activeElement as HTMLElement);
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closePanel(true);
-      } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-        ev.preventDefault();
-        opts[(idx + (ev.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length]?.focus({ preventScroll: true });
-      } else if (ev.key === "Tab") {
-        closePanel(false);
-      }
-    });
-    // A press anywhere else (on a switch, outside the list) or scrolling the panel's body
-    // closes the list; listeners live only while it is open.
-    const onDocDown = (ev: PointerEvent) => {
-      const t = ev.target as Node;
-      if (panel && !panel.contains(t) && !btn.contains(t)) closePanel(false);
-    };
-    const onScroll = (ev: Event) => {
-      const t = ev.target as Node;
-      if (panel && !panel.contains(t)) closePanel(false);
-    };
-    document.addEventListener("pointerdown", onDocDown, true);
-    pop.addEventListener("scroll", onScroll, true);
-    detachPanel = () => {
-      document.removeEventListener("pointerdown", onDocDown, true);
-      pop.removeEventListener("scroll", onScroll, true);
-    };
-    window.setTimeout(() => list.querySelector<HTMLElement>(".ss-option.selected")?.focus({ preventScroll: true }), 0);
-  };
-  btn.addEventListener("click", () => (panel ? closePanel(true) : openPanel()));
-  label.addEventListener("click", () => btn.click());
-
-  renderValue();
-  row.append(top, btn);
-  group.appendChild(row);
-  return () => {
-    if (!panel) return false;
-    closePanel(true);
-    return true;
-  };
-}
-
 function wireTitlebar(): void {
   const sidebarBtn = document.getElementById("titlebar-sidebar");
   if (sidebarBtn) {
@@ -1109,7 +786,9 @@ function wireTitlebar(): void {
   const settingsBtn = document.getElementById("btn-app-settings");
   if (settingsBtn) {
     settingsBtn.innerHTML = ico("gear");
-    settingsBtn.addEventListener("click", () => openAppSettings(settingsBtn));
+    settingsBtn.addEventListener("click", () => openAppSettings(settingsBtn, addUpdateSection));
+    const status = document.getElementById("cli-status");
+    status?.addEventListener("click", () => openAppSettings(status, addUpdateSection, "environment"));
     applyUpdateBadge();
   }
   applyReadingClasses();
@@ -1181,7 +860,7 @@ function updateViews(): void {
   if (hasSession) {
     // Chats that were restored from disk might still need their transcript.
     const tab = state.sessionTabs.get(active!.id);
-    if (tab && tab.claudeSessionId && !getRuntime(tab.id).historyLoaded && !getRuntime(tab.id).historyLoading) {
+    if (tab && tab.conversationId && !getRuntime(tab.id).historyLoaded && !getRuntime(tab.id).historyLoading) {
       void loadHistory(tab);
     }
   }
@@ -1203,7 +882,7 @@ function renderWelcome(root: HTMLElement): void {
     h1.textContent = "Claude Code Studio";
     const sub = document.createElement("p");
     sub.className = "welcome-sub";
-    sub.textContent = "为 Claude Code 打造的轻量桌面工作台。多项目文件树、完整会话体验与即点即看的文件预览，全部运行在本机。";
+    sub.textContent = "为 Claude Code 和 Codex 打造的轻量桌面工作台。多项目文件树、完整会话体验与即点即看的文件预览，全部运行在本机。";
     const features = document.createElement("div");
     features.className = "welcome-features";
     const items: Array<[string, string, string]> = [
@@ -1233,22 +912,22 @@ function renderWelcome(root: HTMLElement): void {
     hint.className = "welcome-hint";
     hint.innerHTML = `<kbd>Ctrl</kbd>+<kbd>N</kbd> 新建会话 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 收起侧边栏 · <kbd>Alt</kbd>+<kbd>Y</kbd> 聚焦输入框`;
     wrap.append(glow, logo, h1, sub, features, cta, hint);
-    if (state.claudeInfo && !state.claudeInfo.found) {
+    if (state.cliInfo && !state.cliInfo.found) {
       const warn = document.createElement("div");
       warn.className = "welcome-warn";
       warn.innerHTML = `<span class="ww-ico">${ico("alert")}</span>`;
       const t = document.createElement("div");
       const b = document.createElement("strong");
-      b.textContent = "未检测到 Claude Code CLI。";
+      b.textContent = providerLabel() + " 暂不可用，请在设置中检查运行环境。";
       const p = document.createElement("div");
-      p.textContent = state.claudeInfo.error || "请先安装并登录 Claude Code。";
+      p.textContent = state.cliInfo.error || "请先安装并登录所选 CLI。";
       t.append(b, p);
       warn.appendChild(t);
       wrap.appendChild(warn);
     }
     const foot = document.createElement("div");
     foot.className = "welcome-foot";
-    foot.textContent = "本地运行 · 复用 Claude Code 的登录状态、设置与会话记录 · 非 Anthropic 官方产品";
+    foot.textContent = "本地运行 · 复用所选 CLI 的登录状态与设置 · 非官方产品";
     wrap.appendChild(foot);
   } else {
     wrap.classList.add("idle");
@@ -1260,7 +939,7 @@ function renderWelcome(root: HTMLElement): void {
     h2.textContent = "选择一个会话，或开始新的任务";
     const sub = document.createElement("p");
     sub.className = "welcome-sub";
-    sub.textContent = "在左侧展开项目浏览文件，或直接在当前项目中新建一个 Claude Code 会话。";
+    sub.textContent = "在左侧展开项目浏览文件，或直接在当前项目中新建一个会话。";
     wrap.append(logo, h2, sub);
     const list = document.createElement("div");
     list.className = "welcome-projects";
@@ -1315,7 +994,7 @@ function wireHeaderButtons(): void {
   histBtn.addEventListener("click", () => {
     const tab = activeSessionTab();
     if (!tab) return;
-    openHistoryPopover(histBtn, tab.projectId, tab.claudeSessionId);
+    openHistoryPopover(histBtn, tab.projectId, tab.conversationId);
   });
 }
 
@@ -1364,7 +1043,7 @@ function openHistoryPopover(anchor: HTMLElement, projectId: string, currentSessi
     if (!sessions.length) {
       const empty = document.createElement("div");
       empty.className = "history-empty";
-      empty.textContent = "这个项目还没有历史会话。发送第一条消息后，Claude Code 会自动保存记录。";
+      empty.textContent = "这个项目还没有历史会话。发送第一条消息后，应用会自动保存记录。";
       body.appendChild(empty);
       return;
     }

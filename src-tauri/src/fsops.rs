@@ -750,7 +750,7 @@ fn summarize_session_file(path: &Path) -> Value {
 }
 
 #[tauri::command]
-pub fn list_sessions(project_path: String) -> Value {
+pub fn list_sessions(app: AppHandle, project_path: String) -> Value {
     let mut sessions: Vec<Value> = Vec::new();
     for dir in project_session_dirs(&project_path) {
         let rd = match fs::read_dir(&dir) {
@@ -767,6 +767,9 @@ pub fn list_sessions(project_path: String) -> Value {
                 sessions.push(summary);
             }
         }
+    }
+    if let Ok(db) = crate::history::History::open(&app) {
+        let _ = db.list(Some(&project_path), &mut sessions);
     }
     sessions.sort_by(|a, b| {
         b.get("mtime")
@@ -831,7 +834,7 @@ fn trim_tool_result_block(block: &Value) -> Value {
     Value::Object(out)
 }
 
-fn trim_transcript_event(v: &Value) -> Option<Value> {
+pub(crate) fn trim_transcript_event(v: &Value) -> Option<Value> {
     if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -884,17 +887,14 @@ fn trim_transcript_event(v: &Value) -> Option<Value> {
                 out.insert("thinking_duration_ms".into(), d.clone());
             }
             // Token usage rides along so a reopened session can restore its context usage.
-            let usage = msg.get("usage").cloned().unwrap_or(Value::Null);
-            out.insert(
-                "message".into(),
-                json!({
-                    "id": msg.get("id").cloned().unwrap_or(Value::Null),
-                    "role": "assistant",
-                    "model": msg.get("model").cloned().unwrap_or(Value::Null),
-                    "usage": usage,
-                    "content": blocks
-                }),
-            );
+            let mut message = json!({
+                "id": msg.get("id"),
+                "role": "assistant",
+                "model": msg.get("model"),
+                "usage": msg.get("usage")
+            });
+            message["content"] = Value::Array(blocks);
+            out.insert("message".into(), message);
             Some(Value::Object(out))
         }
         "user" => {
@@ -927,7 +927,7 @@ fn trim_transcript_event(v: &Value) -> Option<Value> {
                             Some("tool_result") => kept.push(trim_tool_result_block(b)),
                             Some("text") => {
                                 let t = b.get("text").and_then(Value::as_str).unwrap_or("");
-                                if !t.is_empty() {
+                                if !t.is_empty() && !t.starts_with("<ccs-history>\n") {
                                     kept.push(json!({ "type": "text", "text": cap_str(t, 32_000) }));
                                 }
                             }
@@ -982,19 +982,21 @@ fn trim_transcript_event(v: &Value) -> Option<Value> {
             if blocks.is_empty() {
                 return None;
             }
-            Some(json!({
+            let mut event = json!({
                 "type": "user",
-                "uuid": v.get("uuid").cloned().unwrap_or(Value::Null),
-                "timestamp": v.get("timestamp").cloned().unwrap_or(Value::Null),
-                "message": { "role": "user", "content": blocks }
-            }))
+                "uuid": v.get("uuid"),
+                "timestamp": v.get("timestamp"),
+                "message": { "role": "user" }
+            });
+            event["message"]["content"] = Value::Array(blocks);
+            Some(event)
         }
         _ => None,
     }
 }
 
 #[tauri::command]
-pub fn load_session(project_path: String, session_id: String) -> Result<Value, String> {
+pub fn load_session(app: AppHandle, project_path: String, session_id: String) -> Result<Value, String> {
     if session_id.is_empty()
         || session_id.len() > 80
         || !session_id
@@ -1003,14 +1005,28 @@ pub fn load_session(project_path: String, session_id: String) -> Result<Value, S
     {
         return Err("无效的会话 ID".to_string());
     }
+    let db = crate::history::History::open(&app)?;
+    if let Some((cwd, _)) = db.metadata(&session_id, &project_path)? {
+        let native = find_session_file(&cwd, &session_id)
+            .map(|path| read_transcript(path, &session_id)).transpose()?;
+        return db.merge(&session_id, native, &cwd);
+    }
     let path = find_session_file(&project_path, &session_id)
         .ok_or_else(|| "找不到该会话的本地记录（可能已被清理）".to_string())?;
+    read_transcript(path, &session_id)
+}
+
+fn read_transcript(path: PathBuf, session_id: &str) -> Result<Value, String> {
+    let file = File::open(path).map_err(|e| format!("读取会话记录失败：{e}"))?;
+    read_transcript_data(file, session_id)
+}
+
+fn read_transcript_data(file: impl Read + Seek, session_id: &str) -> Result<Value, String> {
     // A transcript can be tens or hundreds of MB. Only the most recent MAX_EVENTS events are
     // shown, so pass 1 just scans the raw bytes for candidate lines (no JSON parsing) and
     // remembers where the last few hundred start; pass 2 parses only those lines.
     const MAX_EVENTS: usize = 450;
     const TAIL_CANDIDATES: usize = 1600;
-    let file = File::open(&path).map_err(|e| format!("读取会话记录失败：{e}"))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut tail: VecDeque<(u64, usize)> = VecDeque::with_capacity(TAIL_CANDIDATES + 1);
     let mut candidates: usize = 0;
@@ -1051,8 +1067,10 @@ pub fn load_session(project_path: String, session_id: String) -> Result<Value, S
     let mut kept: usize = 0;
     let mut full = false;
     if !tail.is_empty() {
-        let mut file = File::open(&path).map_err(|e| format!("读取会话记录失败：{e}"))?;
-        let mut line: Vec<u8> = Vec::new();
+        // Seek to absolute offsets in the same file and reuse the scan buffer. A single
+        // large attachment can otherwise keep two multi-megabyte buffers alive.
+        let mut file = reader.into_inner();
+        let mut line = buf;
         for (start, len) in tail.into_iter().rev() {
             line.resize(len, 0);
             if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut line).is_err() {
@@ -1082,12 +1100,36 @@ pub fn load_session(project_path: String, session_id: String) -> Result<Value, S
     }
     // Older events were dropped when the window filled up, or the ring no longer held every candidate line.
     let truncated = full || candidates > TAIL_CANDIDATES;
-    Ok(json!({
+    let mut result = json!({
         "sessionId": session_id,
-        "events": events.into_iter().collect::<Vec<Value>>(),
         "total": candidates,
         "truncated": truncated
-    }))
+    });
+    // Move the parsed event trees directly into the IPC response.
+    result["events"] = Value::Array(events.into());
+    Ok(result)
+}
+
+#[test]
+fn transcript_keeps_recent_events_in_order_across_buffer_boundaries() {
+    let mut text = String::new();
+    for i in 0..452 {
+        let event = json!({
+            "type": "user", "uuid": i.to_string(), "message": {"content": "你好".repeat(150)}
+        });
+        text.push_str(&event.to_string());
+        text.push_str("\r\n");
+    }
+    text.push_str(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#);
+    let result = read_transcript_data(std::io::Cursor::new(text), "abc").unwrap();
+    assert_eq!(result["sessionId"], "abc");
+    assert_eq!(result["total"], 453);
+    assert_eq!(result["truncated"], true);
+    let events = result["events"].as_array().unwrap();
+    assert_eq!(events.len(), 450);
+    assert_eq!(events[0]["uuid"], "3");
+    assert_eq!(events[448]["uuid"], "451");
+    assert_eq!(events[449]["message"]["content"][0]["text"], "done");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1936,7 +1978,7 @@ pub fn import_vscode_sessions() -> Value {
 /* ------------------------------------------------------------------ */
 
 #[tauri::command]
-pub fn scan_claude_sessions() -> Value {
+pub fn scan_claude_sessions(app: AppHandle) -> Value {
     // VS Code metadata (archived / open / unread / groups / tab titles) comes along
     // so that importing a scanned session can carry those hints over as well.
     let vscode = import_vscode_sessions();
@@ -2042,12 +2084,12 @@ pub fn scan_claude_sessions() -> Value {
         }
     }
 
-    sessions.sort_by(|a, b| {
-        b.get("mtime")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .cmp(&a.get("mtime").and_then(Value::as_i64).unwrap_or(0))
-    });
+    if let Ok(db) = crate::history::History::open(&app) {
+        let before = sessions.len();
+        let _ = db.list(None, &mut sessions);
+        total_files += sessions.len() - before;
+    }
+    sessions.sort_by_key(|s| std::cmp::Reverse(s["mtime"].as_i64()));
     // Keep payload bounded for very large histories on disk.
     if sessions.len() > 4000 {
         sessions.truncate(4000);
@@ -2431,7 +2473,7 @@ fn prompt_line_text(v: &Value) -> Option<String> {
     }
 }
 
-fn line_time_ms(v: &Value) -> Option<i64> {
+pub(crate) fn line_time_ms(v: &Value) -> Option<i64> {
     let s = v.get("timestamp").and_then(Value::as_str)?;
     chrono_parse_ms(s)
 }
@@ -2475,6 +2517,7 @@ fn chrono_parse_ms(s: &str) -> Option<i64> {
 /// as it stood when that message was sent; the original transcript is not touched.
 #[tauri::command]
 pub fn fork_session_transcript(
+    app: AppHandle,
     project_path: String,
     session_id: String,
     new_session_id: String,
@@ -2487,6 +2530,24 @@ pub fn fork_session_transcript(
     }
     if !valid_fork_id(&new_session_id) {
         return Err("无效的新会话 ID".to_string());
+    }
+    let mut db = crate::history::History::open(&app)?;
+    if let Some((cwd, _)) = db.metadata(&session_id, &project_path)? {
+        // A fork must never resume or mutate the source thread.
+        let mut history = load_session(app, project_path.clone(), session_id)?;
+        if history["truncated"] == true {
+            return Err("该混合会话超出历史窗口，无法安全复制全部记录".into());
+        }
+        let events = history["events"].as_array_mut().ok_or("无法读取会话")?;
+        if let Some(id) = target_uuid {
+            let index = events.iter().position(|e| e["uuid"] == id).ok_or("找不到要回退的消息")?;
+            events.truncate(index + 1);
+        } else if target_text.is_some() || target_time_ms.is_some() {
+            return Err("无法定位要回退的消息".into());
+        }
+        for event in events.iter_mut() { event["provider"] = json!("snapshot"); }
+        db.begin(&new_session_id, &project_path, &cwd, "分叉会话", None, events)?;
+        return Ok(json!({"sessionId":new_session_id,"lines":events.len()}));
     }
     let src = find_session_file(&project_path, &session_id)
         .ok_or_else(|| "找不到该会话的本地记录，无法分叉（会话需至少完成一轮对话）".to_string())?;
