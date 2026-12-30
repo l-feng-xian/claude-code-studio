@@ -108,7 +108,7 @@
 | 流畅切换 | 每个会话独立保存滚动位置与行高缓存，切回任意会话只挂载可见窗口并恢复原滚动位置；切换耗时约 5–15 ms，且不会重新读取历史记录造成重复步骤 |
 | 历史会话 | 读取 `~/.claude/projects/` 下的本地 `*.jsonl`，按项目列出历史会话并一键恢复；重启应用后自动还原打开的标签和对话 |
 | 进程自动休眠 | 回合结束后空闲 5 分钟，自动结束 CLI 进程；下次发言时用 `--resume` 或 `thread/resume` 恢复，历史不重复 |
-| 模型与强度 | 会话内切换助手、刷新 CLI 模型列表或手动输入模型 ID。Codex 模型和推理强度需在任务结束后调整 |
+| 模型与强度 | 可刷新 CLI 模型列表，有 6 个及以上模型时可按名称或 ID 搜索。浮框底部可手动输入模型 ID、选择推理强度。Codex 模型和推理强度需在任务结束后调整 |
 | 增量更新 | 启动时及每隔 3 小时自动检查 GitHub 是否有新版本（优先最新 Release，仓库还没有 Release 时读取 main 分支的 `package.json` 版本号；经 WinHTTP 访问，遵循系统代理）；有更新时左下角设置齿轮上出现红色的**「更新」**字样角标。点击齿轮打开应用设置，选择「版本与更新」查看当前版本、最新版本与更新说明，点**「拉取更新」**：有 Release 安装包时下载到本地并可直接运行安装包；源码仓库且应用位于 git 检出目录时执行 `git pull --ff-only` 并显示提交变化（重新构建后生效），便携副本则下载源码包 |
 | 权限模式 | Auto / Manual / Accept edits / Plan / Don't ask / Bypass permissions，运行中热切换；Bypass 二次确认。**新建会话的初始模式默认为 Manual**（可在左下角应用设置中更改，与 VS Code 插件的 `initialPermissionMode` 一致），不再继承上一个会话的模式。行为对齐 VS Code 插件（Claude Code SDK 协议）：① 切换即发送 `set_permission_mode` 控制请求，CLI 在 `control_response` 里回传实际生效的模式（可能被拒绝或换成别的模式）；② CLI 通过 `system/init` 与 `system/status` 的 `permissionMode` 字段持续上报当前真实模式（包括 CLI 自己在批准 EnterPlanMode / ExitPlanMode 后切换的模式），**以 CLI 上报为准**更新芯片与保存的状态；切换被拒绝时芯片回退到 CLI 确认的模式并提示原因；③ 每轮发送前若 CLI 实际模式与所选模式不一致，会先补发一次 `set_permission_mode` 再提交提示词；请求使用前端生成的 id，CLI 再快的应答也能正确匹配；旧请求的应答不会覆盖之后的选择 ；**对话/任务运行过程中也可切换**：控制请求立即送达正在运行的 CLI，当前回合后续的工具调用即按新权限判定（例如运行中切到 Plan，接下来 Claude 不再执行写操作、改为提交计划确认），提示「当前任务立即按新权限执行」。**会话页整体配色随权限模式切换**：Auto 保持品牌橙、Manual 灰蓝、Accept edits 绿、Plan 蓝、Don't ask 琥珀、Bypass permissions 红——标题栏下沿细线、输入框聚焦边框、发送按钮、上下文圆环、工作状态行、授权卡片等强调色一起切换（深色/浅色主题各自适配） |
 | 自动滚动 | 始终跟随最新输出贴底；底部授权卡片（权限询问 / 计划确认 / 追问）出现或消失、输入框增高导致会话区高度变化时保持贴底，不再把浏览器对 `scrollTop` 的钳制误判为「用户向上滚动」（修复：权限询问后不再自动滚动）。只有用户主动滚动（滚轮、拖动滚动条、触摸、键盘）才解除跟随，「回到最新消息」按钮或滚回底部即恢复 。另外修复了「刚发送提问就显示已完成」：运行中插入的消息恰好赶上上一回合结束（结果先于 CLI 的排队/开始通知到达）时，界面保持运行状态、计时与停止按钮，直到这条消息自己的回合结束；若 CLI 最终没有接管它，约 2 秒后把文字退回输入框并结束回合 |
@@ -242,7 +242,7 @@ npm run tauri build      # 构建 release 与 NSIS 安装包
 构建产物：
 
 - 可执行文件：`src-tauri/target/release/claude-code-studio.exe`
-- 安装包：`src-tauri/target/release/bundle/nsis/Claude Code Studio_1.3.0_x64-setup.exe`
+- Windows 安装包（简体中文、英文）：`src-tauri/target/release/bundle/nsis/Claude Code Studio_1.3.1_x64-setup.exe`
 
 在仓库根目录运行以下命令，验证环境检查、标签拖拽、新建会话、历史记录、助手切换和版本更新功能。
 

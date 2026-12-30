@@ -507,7 +507,10 @@ function updateModelChip(): void {
   if (!tab) return;
   const rt = getRuntime(tab.id);
   const label = modelLabel(tab, rt);
-  btnModel.replaceChildren(Object.assign(document.createElement("span"), { className: "chip-text", textContent: label }));
+  const arrow = document.createElement("span");
+  arrow.className = "model-chevron";
+  arrow.innerHTML = ico("chevronDown");
+  btnModel.replaceChildren(Object.assign(document.createElement("span"), { className: "chip-text", textContent: label }), arrow);
   btnModel.title = label + " · 切换模型与推理强度";
 }
 
@@ -1461,10 +1464,11 @@ function popoverMenu(): HTMLElement {
   return menu;
 }
 
-function choice(menu: HTMLElement, title: string, desc: string, selected: boolean, onClick: () => void, disabled = false): void {
+function choice(menu: HTMLElement, title: string, desc: string, selected: boolean, onClick: () => void, disabled = false): HTMLButtonElement {
   const b = document.createElement("button");
   b.type = "button";
   b.className = "menu-item" + (selected ? " selected" : "");
+  b.setAttribute("aria-pressed", String(selected));
   b.disabled = disabled;
   const check = document.createElement("span");
   check.className = "mi-check";
@@ -1476,6 +1480,7 @@ function choice(menu: HTMLElement, title: string, desc: string, selected: boolea
   b.append(check, body);
   b.onclick = () => { closePopover(); onClick(); };
   menu.append(b);
+  return b;
 }
 
 function openProviderMenu(): void {
@@ -1500,6 +1505,37 @@ function openProviderMenu(): void {
 const modelCache = new Map<string, { models: ModelOption[]; expires: number }>();
 const modelRequests = new Map<string, Promise<ModelOption[]>>();
 
+function effortSelector(tab: SessionTab, codex: boolean, running: boolean, onPick: (effort: EffortLevel) => void): HTMLElement {
+  const current = (codex ? tab.codexEffort : tab.effort) || "";
+  const labels: Record<EffortLevel, string> = { "": "默认", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最大" };
+  const section = document.createElement("div");
+  section.className = "model-effort";
+  const heading = document.createElement("div");
+  heading.className = "effort-heading";
+  const hint = document.createElement("span");
+  heading.append("推理强度", hint);
+  const group = document.createElement("div");
+  group.className = "effort-choices";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "推理强度");
+  for (const e of EFFORTS) {
+    if (codex && e.value === "max") continue;
+    const desc = codex && !e.value ? "由 Codex 决定" : e.desc;
+    const option = document.createElement("button");
+    option.type = "button";
+    option.disabled = running;
+    option.textContent = labels[e.value];
+    option.title = e.label + " · " + desc;
+    option.setAttribute("aria-pressed", String(e.value === current));
+    if (e.value === current) hint.textContent = desc;
+    option.onclick = () => { closePopover(); onPick(e.value); };
+    group.append(option);
+  }
+  if (running) hint.textContent = "当前任务结束后可调整";
+  section.append(heading, group);
+  return section;
+}
+
 function openModelMenu(): void {
   const tab = activeSessionTab();
   if (!tab) return;
@@ -1510,55 +1546,95 @@ function openModelMenu(): void {
   const cwd = sessionCwd(tab) || "";
   const key = JSON.stringify([provider, cwd]);
   const menu = popoverMenu();
+  menu.dataset.provider = provider;
   const head = document.createElement("div");
-  head.className = "menu-section model-heading";
+  head.className = "model-heading";
+  const mark = document.createElement("span");
+  mark.className = "model-mark";
+  mark.innerHTML = ico(codex ? "terminal" : "spark");
+  const count = document.createElement("span");
+  count.className = "model-count";
   const refresh = document.createElement("button");
   refresh.type = "button";
-  refresh.textContent = "刷新";
-  head.append(providerLabel(provider) + " 模型", refresh);
+  refresh.innerHTML = ico("refresh") + "刷新";
+  refresh.title = "重新读取可用模型";
+  head.append(mark, providerLabel(provider) + " 模型", count, refresh);
+  const filter = document.createElement("label");
+  filter.className = "model-search";
+  filter.innerHTML = ico("search");
+  const search = document.createElement("input");
+  search.type = "search";
+  search.placeholder = "搜索模型名称或 ID";
+  search.setAttribute("aria-label", search.placeholder);
+  search.spellcheck = false;
+  filter.append(search);
   const status = document.createElement("div");
   status.className = "model-status";
   status.setAttribute("role", "status");
   const options = popoverMenu();
   options.classList.add("model-options");
-  menu.append(head, status, options);
+  const manual = document.createElement("div");
+  manual.className = "model-manual";
+  menu.append(head, filter, status, options, manual);
   const valid = () => activeSessionTab() === tab && currentProvider(rt) === provider && (sessionCwd(tab) || "") === cwd;
-  const render = (models?: ModelOption[]) => {
+  let rows: ModelOption[] = [];
+  const render = (models: ModelOption[] = rows) => {
+    rows = models;
     options.replaceChildren();
+    manual.replaceChildren();
+    const query = search.value.trim().toLowerCase();
+    filter.hidden = rows.length < 6 && !search.value;
+    count.textContent = rows.length ? String(rows.length) : "";
     const selected = (codex ? tab.codexModel : tab.model) || "";
     const disabled = codex && rt.running;
     const pick = (id: string) => {
       if (valid() && !(codex && rt.running)) changeModel(tab, id);
     };
     const effective = rt.provider === provider && rt.effectiveModel;
-    choice(options, "跟随设置", effective && !selected ? "当前为 " + effective : "使用 CLI 默认模型",
-      !selected, () => pick(""), disabled);
-    const rows = models || (codex ? [] : MODELS.slice(1));
-    for (const m of rows) {
-      choice(options, m.label, m.desc || (m.label !== m.value ? m.value : ""),
-        selected === m.value, () => pick(m.value), disabled);
+    if (!query) {
+      const desc = effective && !selected ? "当前为 " + effective : "使用 CLI 默认模型";
+      choice(options, "跟随设置", desc, !selected, () => pick(""), disabled).title = desc;
     }
+    for (const m of rows) {
+      if (query && ![m.label, m.value].some(text => text.toLowerCase().includes(query))) continue;
+      const item = choice(options, m.label, m.desc || (m.label !== m.value ? m.value : ""),
+        selected === m.value, () => pick(m.value), disabled);
+      item.title = [m.value, m.desc].filter(Boolean).join("\n");
+    }
+    if (!options.childElementCount) options.append(Object.assign(document.createElement("div"), {
+      className: "model-empty", textContent: "未找到匹配的模型，可手动输入 ID",
+    }));
     const custom = !!selected && !rows.some(m => m.value === selected);
-    choice(options, custom ? selected : "指定模型…", "手动输入模型 ID", custom, async () => {
-      const model = await promptTextDialog({ title: providerLabel(provider) + " 模型 ID", value: selected });
+    const edit = choice(manual, custom ? selected : "手动输入模型 ID", "", custom, async () => {
+      const model = await promptTextDialog({ title: providerLabel(provider) + " 模型 ID", value: search.value.trim() || selected });
       if (model?.trim()) pick(model.trim());
     }, disabled);
+    edit.title = custom ? "修改模型 ID · " + selected : "手动输入模型 ID";
+    const icon = document.createElement("span");
+    icon.className = "mi-icon";
+    icon.innerHTML = ico("edit");
+    edit.prepend(icon);
   };
-  menu.append(Object.assign(document.createElement("div"), { className: "menu-sep" }),
-    Object.assign(document.createElement("div"), { className: "menu-section",
-      textContent: rt.running ? "推理强度（当前任务结束后可调整）" : "推理强度（Effort）" }));
-  for (const e of EFFORTS) {
-    if (codex && e.value === "max") continue;
-    choice(menu, e.label, codex && !e.value ? "由 Codex 决定" : e.desc,
-      (codex ? tab.codexEffort || "" : tab.effort) === e.value,
-      () => { if (valid() && !rt.running) changeEffort(tab, e.value); }, rt.running);
-  }
+  menu.append(effortSelector(tab, codex, rt.running, effort => {
+    if (valid() && !rt.running) changeEffort(tab, effort);
+  }));
   let cached = modelCache.get(key);
   render(cached?.models || []);
-  const popover = openPopover(btnModel, menu, { placement: "top", width: 320, className: "model-menu" });
+  btnModel.setAttribute("aria-expanded", "true");
+  const popover = openPopover(btnModel, menu, { placement: "top", width: 368, className: "model-menu",
+    onClose: () => btnModel.setAttribute("aria-expanded", "false"),
+  });
+  const layout = () => {
+    popover.reposition();
+    const active = options.querySelector<HTMLButtonElement>(".selected");
+    options.scrollTop = active && !search.value ? active.offsetTop - (options.clientHeight - active.offsetHeight) / 2 : 0;
+  };
+  layout();
+  search.oninput = () => { render(); layout(); };
   async function fetchModels() {
     refresh.disabled = true;
     status.textContent = "正在从 CLI 读取模型…";
+    popover.reposition();
     const request = modelRequests.get(key) ?? api.listModels(provider, cwd);
     modelRequests.set(key, request);
     try {
@@ -1572,12 +1648,12 @@ function openModelMenu(): void {
       status.textContent = "";
     } catch (err) {
       if (!valid() || !menu.isConnected) return;
-      render(cached?.models);
+      render(cached?.models || (codex ? [] : MODELS.slice(1)));
       status.textContent = String(err) + (cached ? "，仍显示上次列表" : codex ? "，可手动指定模型" : "，显示内置选项");
     } finally {
       if (modelRequests.get(key) === request) modelRequests.delete(key);
       refresh.disabled = false;
-      if (menu.isConnected) popover.reposition();
+      if (menu.isConnected) layout();
     }
   }
   refresh.onclick = () => void fetchModels();
