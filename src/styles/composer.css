@@ -296,7 +296,8 @@ body[data-theme="light"] .composer.focused {
   color: var(--text-2);
 }
 .model-heading button:hover { background: var(--bg-hover); color: var(--text); }
-.model-heading button:disabled .ico { animation: spin 1s linear infinite; }
+.model-heading button:disabled .model-refresh,
+.model-heading button:enabled .model-loading { display: none; }
 .model-heading button .ico, .model-search .ico { width: 14px; height: 14px; }
 .model-search {
   margin: 2px 12px 6px;

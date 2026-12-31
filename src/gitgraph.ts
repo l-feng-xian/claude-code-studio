@@ -159,7 +159,7 @@ let loading = false;
 let error: string | null = null;
 let loadingMore = false;
 let actionBusy = false;
-let skip = 0;
+let scannedProjects = "";
 let pageSize = PAGE_SIZE;
 let branchesFilter: string[] = [];
 let includeStashes = true;
@@ -304,8 +304,8 @@ function opForAction(action: string): string | null {
   }
 }
 
-function runRefresh(opts: { resetScroll?: boolean; keepDetails?: boolean } = {}): Promise<void> {
-  return runWithLoading("refresh", () => refreshData(opts));
+function runRefresh(opts: { resetScroll?: boolean } = {}): Promise<void> {
+  return runWithLoading("refresh", () => selectedRepo ? refreshData(opts) : ensureLoaded(true));
 }
 
 function pad2(n: number): string {
@@ -365,20 +365,6 @@ function saveDraft(): void {
     localStorage.setItem(draftKey(selectedRepo), scDraft);
   } catch {
     /* ignore */
-  }
-}
-
-async function fetchWorkingFiles(): Promise<void> {
-  if (!selectedRepo) return;
-  if (!data?.dirty) {
-    workingFiles = [];
-    return;
-  }
-  try {
-    const res = await api.gitWorkingDetails(selectedRepo);
-    workingFiles = res.files;
-  } catch {
-    workingFiles = [];
   }
 }
 
@@ -618,7 +604,13 @@ export function initGitGraph(): void {
   inited = true;
   viewEl = document.getElementById("git-view")!;
   on("active", () => {
-    if (state.active?.kind === "git") void ensureLoaded();
+    if (!isGitGraphActive()) return;
+    // updateViews unhides the tab later in this event. Recheck the virtual range
+    // before paint in case the window changed size while the graph was hidden.
+    queueMicrotask(() => {
+      if (isGitGraphActive() && data) renderCommitWindow();
+    });
+    void ensureLoaded();
   });
   window.addEventListener("keydown", onGlobalKeyDown);
   if (state.active?.kind === "git") void ensureLoaded();
@@ -626,10 +618,8 @@ export function initGitGraph(): void {
 
 export function openGitGraph(projectPath?: string): void {
   pendingPreferPath = projectPath || contextProjectPath();
+  // openGitTab emits "active" even when the singleton tab already exists.
   openGitTab();
-  if (inited && state.active?.kind === "git") {
-    void ensureLoaded(true);
-  }
 }
 
 function contextProjectPath(): string | null {
@@ -654,118 +644,143 @@ function saveRepoRoot(root: string): void {
   }
 }
 
-let loadedOnce = false;
-
-async function ensureLoaded(force = false): Promise<void> {
-  if (!force && loadedOnce && data && selectedRepo) return;
-  await refreshRepoOptions();
-  if (!selectedRepo) {
-    loadedOnce = true;
-    render();
-    return;
-  }
-  await loadRepoData(true);
-}
-
-async function refreshRepoOptions(): Promise<void> {
-  viewEl = viewEl || document.getElementById("git-view")!;
-  if (!repos.length) {
+/** Reuse the repository list across tab switches. A rescan or a change to the
+ * project list invalidates it, without clearing the currently displayed graph. */
+async function ensureLoaded(rescan = false): Promise<void> {
+  const paths = state.projects.map(p => p.path);
+  const key = JSON.stringify(paths);
+  const prefer = pendingPreferPath || contextProjectPath();
+  pendingPreferPath = null;
+  if (!rescan && scannedProjects === key && (loading || loadingMore)) return;
+  if (rescan || !selectedRepo || scannedProjects !== key) {
+    const token = ++repoToken;
+    scannedProjects = key;
     loading = true;
-    render();
-  }
-  try {
-    const paths = state.projects.map((p) => p.path);
-    const found = await api.gitListRepos(paths);
-    repos = found.map((r) => {
-      const pr = state.projects.find((p) => samePath(p.path, r.projectPath));
-      return { ...r, projectId: pr?.id };
-    });
-  } catch (err) {
-    repos = [];
-    toast(`读取 Git 仓库失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  }
-  if (selectedRepo && !repos.some((r) => r.root === selectedRepo)) selectedRepo = null;
-  if (!selectedRepo) {
-    const prefer = pendingPreferPath || contextProjectPath();
+    loadingMore = false;
+    if (!viewEl.firstChild) render();
+    try {
+      const found = await api.gitListRepos(paths);
+      if (token !== repoToken) return;
+      repos = found.map(r => ({
+        ...r, projectId: state.projects.find(p => samePath(p.path, r.projectPath))?.id,
+      }));
+    } catch (err) {
+      if (token !== repoToken) return;
+      scannedProjects = "";
+      loading = false;
+      toast(`读取 Git 仓库失败：${err instanceof Error ? err.message : String(err)}`, "error");
+      if (!data) render();
+      return;
+    }
+    loading = false;
     const saved = savedRepoRoot();
-    const byExact = prefer ? repos.find((r) => samePath(r.root, prefer)) : undefined;
-    const byPrefer = prefer ? repos.find((r) => samePath(r.projectPath, prefer)) : undefined;
-    const bySaved = saved ? repos.find((r) => r.root === saved) : undefined;
-    const chosen = byExact || byPrefer || bySaved || repos[0];
-    selectedRepo = chosen?.root || null;
-    pendingPreferPath = null;
+    const chosen = repos.find(r => r.root === selectedRepo)
+      || repos.find(r => prefer && samePath(r.root, prefer))
+      || repos.find(r => prefer && samePath(r.projectPath, prefer))
+      || repos.find(r => r.root === saved) || repos[0];
+    selectedRepo = chosen?.root ?? null;
+    if (!selectedRepo) {
+      resetRepoView();
+      render();
+      return;
+    }
+    saveRepoRoot(selectedRepo);
   }
-  if (selectedRepo) saveRepoRoot(selectedRepo);
-  loading = false;
+  await refreshData({ background: !rescan });
 }
 
-/* ------------------------------------------------------------------ */
-/* Data loading                                                        */
-/* ------------------------------------------------------------------ */
+function resetRepoView(): void {
+  ++detailsToken;
+  data = null;
+  selectedHash = compareBase = null;
+  details = null;
+  compareFiles = workingFiles = null;
+  detailsLoading = false;
+  detailsError = null;
+  findQuery = "";
+  findMatches.clear();
+  findPos = -1;
+  pageSize = PAGE_SIZE;
+  loadingMore = false;
+  commitListEl = commitInnerEl = inlineDetailsEl = null;
+  buildRows();
+}
 
-async function loadRepoData(resetView: boolean): Promise<void> {
-  if (!selectedRepo) return;
-  if (resetView) applyRepoSettings(selectedRepo);
+// Commits are immutable. Compare the ordered hashes without serializing the
+// entire history (including author names and subjects) on each activation.
+function sameGraph(a: GitGraphData, b: GitGraphData): boolean {
+  const { commits: left, ...prev } = a;
+  const { commits: right, ...next } = b;
+  return left.length === right.length && left.every((c, i) => c.hash === right[i].hash)
+    && JSON.stringify(prev) === JSON.stringify(next);
+}
+
+async function refreshData(opts: { resetScroll?: boolean; background?: boolean } = {}): Promise<void> {
+  const root = selectedRepo;
+  if (!root) return;
   const token = ++repoToken;
   loading = true;
+  loadingMore = false;
   error = null;
-  if (resetView) {
-    data = null;
-    selectedHash = null;
-    compareBase = null;
-    details = null;
-    compareFiles = null;
-    workingFiles = null;
-    findQuery = "";
-    findMatches.clear();
-    findPos = -1;
-    pageSize = PAGE_SIZE;
-  }
-  render();
-  try {
-    const res = await api.gitGraphLoad(selectedRepo, 0, pageSize, branchesFilter, graphLoadOpts());
-    if (token !== repoToken) return;
-    data = res;
-    loading = false;
-    error = null;
-    normalizeSelectionAfterLoad();
-    await fetchWorkingFiles();
-    if (token !== repoToken) return;
-    buildRows();
-    render(resetView ? { resetScroll: true } : {});
-    if (selectedHash) void loadDetails();
-    else renderDetails();
-  } catch (err) {
-    if (token !== repoToken) return;
-    loading = false;
-    data = null;
-    error = err instanceof Error ? err.message : String(err);
+  if (!data || data.root !== root) {
+    resetRepoView();
+    applyRepoSettings(root);
     render();
   }
-}
-
-async function refreshData(opts: { resetScroll?: boolean; keepDetails?: boolean } = {}): Promise<void> {
-  if (!selectedRepo) return;
-  const prevScroll = commitListEl?.scrollTop ?? 0;
-  const token = ++repoToken;
-  loading = true;
-  error = null;
   try {
-    const res = await api.gitGraphLoad(selectedRepo, 0, pageSize, branchesFilter, graphLoadOpts());
+    const branches = branchesFilter.slice();
+    const options = graphLoadOpts();
+    const res = await api.gitGraphLoad(root, 0, pageSize, branches, options);
     if (token !== repoToken) return;
+    // The backend caps a single page at 500. Keep the user's loaded range.
+    while (res.hasMore && res.commits.length < pageSize) {
+      const page = await api.gitGraphLoad(root, res.commits.length, pageSize - res.commits.length, branches, options);
+      if (token !== repoToken) return;
+      res.commits.push(...page.commits);
+      res.hasMore = page.hasMore && page.commits.length > 0;
+    }
+    const files = res.dirty ? (await api.gitWorkingDetails(root)).files : [];
+    if (token !== repoToken) return;
+    // Publish one consistent snapshot only after both reads have succeeded.
+    const initial = !data;
+    const graphChanged = !data || opts.resetScroll || !sameGraph(data, res);
+    const filesChanged = JSON.stringify(workingFiles) !== JSON.stringify(files);
     data = res;
+    workingFiles = files;
     loading = false;
+    const oldSelection = selectedHash;
+    const oldBase = compareBase;
     normalizeSelectionAfterLoad();
-    await fetchWorkingFiles();
-    if (token !== repoToken) return;
-    buildRows();
-    render({ preserveScroll: opts.resetScroll ? 0 : prevScroll });
-    if (selectedHash) void loadDetails();
-    else renderDetails();
+    if (graphChanged) {
+      buildRows();
+      recomputeFind();
+      if (findPos >= 0) findPos = [...findMatches].indexOf(selectedHash ?? "");
+    }
+    if (initial) {
+      render({ resetScroll: true });
+      return;
+    }
+    if (graphChanged) updateGraphView(!!opts.resetScroll);
+    else updateLoadMoreEl();
+    if (filesChanged) refreshScFileList();
+    if (oldSelection !== selectedHash || oldBase !== compareBase || detailsError) {
+      void loadDetails();
+    } else if (effectiveCompare()?.target === "WORKING" && !detailsLoading) {
+      void loadDetails(true);
+    } else if (selectedHash && (graphChanged || (filesChanged && selectedHash === "WORKING"))) {
+      refreshDetailsView();
+    }
   } catch (err) {
     if (token !== repoToken) return;
     loading = false;
-    error = err instanceof Error ? err.message : String(err);
+    const message = err instanceof Error ? err.message : String(err);
+    if (data) {
+      updateLoadMoreEl();
+      if (opts.background) console.warn("Git Graph 后台刷新失败", message);
+      else toast(`刷新 Git Graph 失败：${message}`, "error");
+      return;
+    }
+    error = message;
     render();
   }
 }
@@ -786,11 +801,10 @@ function normalizeSelectionAfterLoad(): void {
 }
 
 async function loadMoreCommits(): Promise<void> {
-  if (!data || !selectedRepo || loadingMore || !data.hasMore) return;
+  if (!data || !selectedRepo || loading || loadingMore || !data.hasMore) return;
   loadingMore = true;
   updateLoadMoreEl();
   const token = repoToken;
-  const prevScroll = commitListEl?.scrollTop ?? 0;
   try {
     const res = await api.gitGraphLoad(selectedRepo, data.commits.length, PAGE_SIZE, branchesFilter, graphLoadOpts());
     if (token !== repoToken) return;
@@ -799,8 +813,10 @@ async function loadMoreCommits(): Promise<void> {
     pageSize = data.commits.length;
     loadingMore = false;
     buildRows();
-    render({ preserveScroll: prevScroll });
+    recomputeFind();
+    updateGraphView(false);
   } catch (err) {
+    if (token !== repoToken) return;
     loadingMore = false;
     toast(`加载更多提交失败：${err instanceof Error ? err.message : String(err)}`, "error");
     updateLoadMoreEl();
@@ -839,8 +855,21 @@ function effectiveCompare(): CompareMeta | null {
   return { base, target };
 }
 
-async function loadDetails(): Promise<void> {
+async function loadDetails(background = false): Promise<void> {
   const token = ++detailsToken;
+  const cmp = effectiveCompare();
+  // A working-tree comparison can change even when the file count is unchanged.
+  if (background && cmp && data && compareFiles) {
+    try {
+      const res = await api.gitCompareFiles(data.root, cmp.base, cmp.target);
+      if (token !== detailsToken || JSON.stringify(compareFiles) === JSON.stringify(res.files)) return;
+      compareFiles = res.files;
+      refreshDetailsView();
+    } catch (err) {
+      if (token === detailsToken) console.warn("刷新 Git 比较失败", err);
+    }
+    return;
+  }
   details = null;
   compareFiles = null;
   detailsError = null;
@@ -849,19 +878,19 @@ async function loadDetails(): Promise<void> {
     renderDetails();
     return;
   }
+  // The working tree was read together with the graph.
+  if (!cmp && selectedHash === "WORKING") {
+    detailsLoading = false;
+    renderDetails();
+    return;
+  }
   detailsLoading = true;
   renderDetails();
   try {
-    const cmp = effectiveCompare();
     if (cmp) {
       const res = await api.gitCompareFiles(data.root, cmp.base, cmp.target);
       if (token !== detailsToken) return;
       compareFiles = res.files;
-    } else if (selectedHash === "WORKING") {
-      const res = await api.gitWorkingDetails(data.root);
-      if (token !== detailsToken) return;
-      workingFiles = res.files;
-      refreshScFileList();
     } else {
       const res = await api.gitCommitDetails(data.root, selectedHash);
       if (token !== detailsToken) return;
@@ -880,11 +909,28 @@ async function loadDetails(): Promise<void> {
 /* Shell rendering                                                     */
 /* ------------------------------------------------------------------ */
 
-function render(opts: { resetScroll?: boolean; preserveScroll?: number } = {}): void {
+// Keep the scrolling container and editable inputs mounted. Rows capture their
+// metadata in event handlers, so only reuse them within the same snapshot.
+function updateGraphView(resetScroll: boolean): void {
+  if (!commitListEl || !commitInnerEl) return;
+  viewEl.querySelector(".gg-topbar")?.replaceWith(buildTopbar());
+  const branch = currentBranch();
+  const chip = viewEl.querySelector<HTMLButtonElement>(".gg-sc-branch");
+  const message = viewEl.querySelector<HTMLTextAreaElement>(".gg-sc-msg");
+  if (chip && message) setBranchLabels(chip, message, branch);
+  const col = viewEl.querySelector<HTMLElement>(".gg-th-graph");
+  if (col) col.style.width = `${graphWidth()}px`;
+  if (resetScroll) commitListEl.scrollTop = 0;
+  commitInnerEl.querySelectorAll(".gg-row").forEach(row => row.remove());
+  renderCommitWindow(true);
+  updateFindUI();
+}
+
+function render(opts: { resetScroll?: boolean } = {}): void {
   if (!inited) return;
   viewEl = viewEl || document.getElementById("git-view")!;
-  closePopover();
-  const prevScroll = opts.preserveScroll ?? (opts.resetScroll ? 0 : commitListEl?.scrollTop ?? 0);
+  if (isGitGraphActive()) closePopover();
+  const prevScroll = opts.resetScroll ? 0 : commitListEl?.scrollTop ?? 0;
 
   if (!repos.length && !loading) {
     viewEl.replaceChildren(buildEmptyShell(
@@ -914,7 +960,7 @@ function render(opts: { resetScroll?: boolean; preserveScroll?: number } = {}): 
     errEl.appendChild(el("div", "gg-state-title", "无法加载 Git Graph"));
     errEl.appendChild(el("div", "gg-state-sub", error));
     const retry = el("button", "btn btn-primary", "重试");
-    retry.addEventListener("click", () => void loadRepoData(true));
+    retry.addEventListener("click", () => void ensureLoaded(true));
     errEl.appendChild(retry);
     root.appendChild(errEl);
     viewEl.replaceChildren(root);
@@ -967,6 +1013,7 @@ function render(opts: { resetScroll?: boolean; preserveScroll?: number } = {}): 
   list.scrollTop = prevScroll;
   renderCommitWindow(true);
   updateLoadMoreEl();
+  updateFindUI();
   renderDetails();
   if (findOpen && findFocus) {
     findFocus = false;
@@ -985,12 +1032,7 @@ function buildEmptyShell(title: string, sub: string, showRefresh: boolean): HTML
   stateEl.appendChild(el("div", "gg-state-sub", sub));
   if (showRefresh) {
     const btn = el("button", "btn btn-primary", "刷新仓库列表");
-    btn.addEventListener("click", () => {
-      repos = [];
-      selectedRepo = null;
-      loadedOnce = false;
-      void ensureLoaded(true);
-    });
+    btn.addEventListener("click", () => void ensureLoaded(true));
     stateEl.appendChild(btn);
   }
   wrap.appendChild(stateEl);
@@ -1131,7 +1173,12 @@ async function doCommit(opts: { amend?: boolean; push?: boolean; stageAll?: bool
   } finally {
     commitBusy = false;
     setOpLoading("commit", false);
-    render();
+    const message = viewEl.querySelector<HTMLTextAreaElement>(".gg-sc-msg");
+    if (message && message.value !== scDraft) message.value = scDraft;
+    const submit = viewEl.querySelector<HTMLButtonElement>(".gg-sc-commit-btn");
+    if (submit) submit.disabled = !scDraft.trim();
+    const caret = viewEl.querySelector<HTMLButtonElement>("[data-gg-commit-caret]");
+    if (caret) caret.disabled = false;
   }
 }
 
@@ -1177,16 +1224,19 @@ function buildScFileRow(f: GitFileChange, staged: boolean): HTMLElement {
   return row;
 }
 
+function setBranchLabels(chip: HTMLButtonElement, message: HTMLTextAreaElement, branch: string): void {
+  chip.title = branch ? `当前分支 ${branch} · 点击切换分支` : "分离 HEAD · 点击切换分支";
+  chip.querySelector("span")!.textContent = branch || "HEAD";
+  message.placeholder = `消息（Ctrl+Enter 在“${branch || "HEAD"}”提交）`;
+}
+
 function buildSourceControl(): HTMLElement {
   const panel = el("aside", "gg-sc");
-  const branch = currentBranch();
   const head = el("div", "gg-sc-head");
   const title = el("span", "gg-sc-title", "源代码管理");
   const branchChip = el("button", "gg-sc-branch");
   branchChip.type = "button";
-  branchChip.title = branch ? `当前分支 ${branch} · 点击切换分支` : "分离 HEAD · 点击切换分支";
   branchChip.innerHTML = `${ico("branch")}<span></span>${ico("chevronDown", "gg-branch-caret")}`;
-  (branchChip.querySelector("span") as HTMLElement).textContent = branch || "HEAD";
   branchChip.dataset.ggOp = "checkout";
   branchChip.addEventListener("click", () => openBranchSwitchMenu(branchChip));
   const syncBtn = iconBtn("sync", "同步更改（拉取并推送）", "gg-tb-btn");
@@ -1201,7 +1251,7 @@ function buildSourceControl(): HTMLElement {
   const commitBox = el("div", "gg-sc-commit");
   const ta = el("textarea", "gg-sc-msg");
   ta.rows = 3;
-  ta.placeholder = `消息（Ctrl+Enter 在“${branch || "HEAD"}”提交）`;
+  setBranchLabels(branchChip, ta, currentBranch());
   ta.value = scDraft;
   ta.spellcheck = false;
   ta.addEventListener("input", () => {
@@ -1264,7 +1314,10 @@ function buildSourceControl(): HTMLElement {
 
 function refreshScFileList(): void {
   const list = viewEl?.querySelector<HTMLElement>(".gg-sc-files");
-  if (list) fillScFilesInto(list);
+  if (!list) return;
+  const scroll = list.scrollTop;
+  fillScFilesInto(list);
+  list.scrollTop = scroll;
 }
 
 function fillScFilesInto(list: HTMLElement): void {
@@ -1591,7 +1644,7 @@ function openRepoMenu(anchor: HTMLElement): void {
       if (selected) return;
       selectedRepo = r.root;
       saveRepoRoot(r.root);
-      void loadRepoData(true);
+      void refreshData();
     });
     menu.appendChild(b);
   }
@@ -1601,15 +1654,7 @@ function openRepoMenu(anchor: HTMLElement): void {
   rescan.innerHTML = `<span class="mi-icon">${ico("refresh")}</span><span class="mi-label">重新扫描项目中的仓库</span>`;
   rescan.addEventListener("click", () => {
     closePopover();
-    const keep = selectedRepo;
-    void (async () => {
-      repos = [];
-      await refreshRepoOptions();
-      if (!selectedRepo) selectedRepo = keep;
-      saveRepoRoot(selectedRepo || "");
-      if (selectedRepo) await loadRepoData(true);
-      else render();
-    })();
+    void ensureLoaded(true);
   });
   menu.appendChild(rescan);
   openPopover(anchor, menu, { align: "start", placement: "bottom", width: 330 });
@@ -1801,6 +1846,8 @@ function selectRow(key: string, ctrl: boolean): void {
 }
 
 function closeDetails(): void {
+  ++detailsToken;
+  detailsLoading = false;
   selectedHash = null;
   compareBase = null;
   details = null;
@@ -1809,6 +1856,12 @@ function closeDetails(): void {
   updateExpandedIndex();
   refreshRowHighlights();
   renderDetails();
+}
+
+function refreshDetailsView(): void {
+  const offsets = Array.from(inlineDetailsEl?.querySelectorAll(".scroll") ?? [], node => node.scrollTop);
+  renderDetails();
+  inlineDetailsEl?.querySelectorAll(".scroll").forEach((node, i) => { node.scrollTop = offsets[i] ?? 0; });
 }
 
 function renderDetails(): void {
@@ -3636,4 +3689,3 @@ export function isGitGraphActive(): boolean {
 void emit;
 void openGitTab;
 void refsByHash;
-void skip;

@@ -340,9 +340,6 @@ body[data-theme="light"] #session-view[data-mode="bypassPermissions"] {
   width: 12px;
   height: 12px;
 }
-.user-insert-badge.held .uib-ico {
-  animation: pulse 1.2s ease-in-out infinite;
-}
 .user-insert-badge.done .uib-ico {
   color: var(--green);
 }
@@ -429,8 +426,14 @@ body[data-theme="light"] .timeline-group {
   background: var(--green);
 }
 .t-dot.active {
-  background: var(--amber);
-  animation: pulse 1.25s ease-in-out infinite;
+  display: grid;
+  place-content: center;
+  background: var(--bg-app);
+  color: var(--amber);
+}
+.t-dot.active .ico {
+  width: 13px;
+  height: 13px;
 }
 .t-dot.waiting {
   background: var(--amber);
@@ -504,7 +507,6 @@ body[data-theme="light"] .timeline-group {
 }
 .think-ico.live {
   color: var(--accent);
-  animation: pulse 1.3s ease-in-out infinite;
 }
 .think-chev {
   width: 12px;
@@ -553,7 +555,9 @@ body[data-theme="light"] .timeline-group {
   margin-top: -2px;
 }
 .working-row .assistant-icon {
-  margin-top: calc(.75em - 8px);
+  width: 20px;
+  height: 20px;
+  margin-top: calc(.75em - 10px);
 }
 .working-body {
   display: flex;

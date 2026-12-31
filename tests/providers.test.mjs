@@ -95,6 +95,12 @@ test("tab SVGs respect saved choices, live ownership and permission status witho
   initTabs();
   const tabs = strip.children;
   assert.deepEqual(tabs.map(t => t.dataset.provider), ["claude", "codex"]);
+  const { ico } = await load("icons");
+  for (const svg of [...tabs.map(t => t.children[0].innerHTML), ico("activityLines")]) {
+    assert.match(svg, /stroke="currentColor"/);
+    assert.match(svg, /<path [^>]*pathLength=/);
+    assert.doesNotMatch(svg, /fill="(?!none")/);
+  }
   assert.match(tabs[1].children[0].innerHTML, /codex-cursor/);
   changeProvider(tab, "codex");
   assert.equal(tabs[0].dataset.provider, "codex");

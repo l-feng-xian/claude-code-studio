@@ -566,15 +566,14 @@ body[data-theme="light"] .sm-row.current .sm-dot {
   background: #1d4f7a;
   border-color: #1d4f7a;
 }
-.sm-row.waiting .sm-dot {
-  background: var(--amber);
-  border-color: var(--amber);
-  animation: pulse 1.2s ease-in-out infinite;
+.sm-activity {
+  display: flex;
+  flex: none;
+  margin: 0 -4px;
+  color: var(--green);
 }
-.sm-row.working .sm-dot {
-  background: var(--green);
-  border-color: var(--green);
-  animation: pulse 1.2s ease-in-out infinite;
+.sm-row.waiting .sm-activity {
+  color: var(--amber);
 }
 .sm-row.unread .sm-dot {
   background: var(--blue);

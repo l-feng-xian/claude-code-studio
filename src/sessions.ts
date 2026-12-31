@@ -969,7 +969,7 @@ function render(): void {
     }
     if (!fresh.items.length && loading && (!loadedScope || loadedScope.scopeKey !== fresh.scopeKey)) {
       const loadingEl = el("div", "sm-loading");
-      loadingEl.innerHTML = `<div class="spinner"></div><div>Loading sessions…</div>`;
+      loadingEl.innerHTML = `${ico("activityLines")}<div>Loading sessions…</div>`;
       list.replaceChildren(loadingEl);
       return;
     }
@@ -1341,7 +1341,9 @@ function renderRow(vm: SessionsViewModel, item: ManagedSession): HTMLElement {
   row.tabIndex = 0;
   row.title = item.id === item.tabId ? item.title : `${item.title}\n${item.id}`;
 
-  const dot = el("span", "sm-dot");
+  const busy = item.waiting || item.working;
+  const dot = el("span", busy ? "sm-activity" : "sm-dot");
+  if (busy) dot.innerHTML = ico("activityLines");
   row.appendChild(dot);
 
   if (isRenaming) {
@@ -2025,7 +2027,7 @@ function updateScanFooter(): void {
   const importBtn = footer.querySelector<HTMLButtonElement>(".scan-import-btn");
   if (importBtn) {
     importBtn.disabled = st.selected.size === 0 || st.importing;
-    importBtn.innerHTML = `${st.importing ? '<span class="mini-spin"></span>' : ico("check")}<span>${st.importing ? "正在导入…" : `导入所选会话 (${st.selected.size})`}</span>`;
+    importBtn.innerHTML = `${ico(st.importing ? "activityLines" : "check")}<span>${st.importing ? "正在导入…" : `导入所选会话 (${st.selected.size})`}</span>`;
   }
   const allBtn = footer.querySelector<HTMLButtonElement>(".scan-select-all");
   if (allBtn) {
@@ -2067,7 +2069,7 @@ function renderScanModal(): void {
 
   if (st.loading) {
     const body = el("div", "scan-state");
-    body.innerHTML = `<div class="spinner"></div><div>正在扫描本机会话…</div><div class="scan-state-sub">读取本地 Claude Code、Codex、Studio 会话和 VS Code 元数据</div>`;
+    body.innerHTML = `${ico("activityLines")}<div>正在扫描本机会话…</div><div class="scan-state-sub">读取本地 Claude Code、Codex、Studio 会话和 VS Code 元数据</div>`;
     card.appendChild(body);
   } else if (st.error) {
     const body = el("div", "scan-state");

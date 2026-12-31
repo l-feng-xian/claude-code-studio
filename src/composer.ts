@@ -1556,7 +1556,7 @@ function openModelMenu(): void {
   count.className = "model-count";
   const refresh = document.createElement("button");
   refresh.type = "button";
-  refresh.innerHTML = ico("refresh") + "刷新";
+  refresh.innerHTML = ico("refresh", "model-refresh") + ico("activityLines", "model-loading") + "刷新";
   refresh.title = "重新读取可用模型";
   head.append(mark, providerLabel(provider) + " 模型", count, refresh);
   const filter = document.createElement("label");

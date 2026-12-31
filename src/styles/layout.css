@@ -117,55 +117,100 @@
   width: 14px;
   height: 14px;
 }
-/* Shared by session tabs and the running indicator below the transcript. */
-.assistant-icon .ico {
-  width: 16px;
-  height: 16px;
-  color: var(--accent);
+/* Resolve Claude's colour above the session's permission-mode overrides. */
+body {
+  --claude-icon: var(--accent);
+  --claude-running: #ff9468;
+  --codex-running: #78bcff;
 }
-[data-provider="codex"] > .assistant-icon .ico {
+body[data-theme="light"] {
+  --claude-running: #d65121;
+  --codex-running: #195ddd;
+}
+
+/* Tabs and the working row share a fixed slot. Motion never moves the label. */
+.assistant-icon {
+  position: relative;
+  margin-right: 2px;
+  color: var(--claude-icon);
+}
+[data-provider="codex"] > .assistant-icon {
   color: var(--blue);
-  width: 18px;
-  height: 18px;
 }
-.assistant-icon .codex-prompt {
-  stroke: var(--bg-app);
+.assistant-icon .ico {
+  width: 112.5%;
+  height: 112.5%;
 }
-[data-status="waiting"] > .assistant-icon .ico {
+[data-provider="claude"][data-status="running"] > .assistant-icon {
+  color: var(--claude-running);
+}
+[data-provider="codex"][data-status="running"] > .assistant-icon {
+  color: var(--codex-running);
+}
+[data-status="waiting"] > .assistant-icon {
   color: var(--amber);
 }
-[data-status="errored"] > .assistant-icon .ico {
+[data-status="errored"] > .assistant-icon {
   color: var(--red);
 }
 @media (prefers-reduced-motion: no-preference) {
-  [data-provider="claude"][data-status="running"] > .assistant-icon .ico {
-    animation: claude-turn 2.8s linear infinite;
+  /* Only the strokes move. The faint cloud outline stays in place. */
+  :is([data-status="running"], [data-status="waiting"]) > .assistant-icon g path,
+  .activity-lines path {
+    stroke-dasharray: 100 160;
   }
-  [data-status="running"] > .assistant-icon .codex-prompt {
-    animation: codex-type 1.4s ease-in-out infinite;
+  [data-status="running"] > .assistant-icon .claude-rays path {
+    animation: claude-draw 1.2s linear var(--ray-delay) infinite;
+  }
+  .claude-rays path:nth-child(1) { --ray-delay: -1s; }
+  .claude-rays path:nth-child(2) { --ray-delay: -.84s; }
+  .claude-rays path:nth-child(3) { --ray-delay: -.68s; }
+  .claude-rays path:nth-child(4) { --ray-delay: -.52s; }
+  .claude-rays path:nth-child(5) { --ray-delay: -.36s; }
+  .claude-rays path:nth-child(6) { --ray-delay: -.2s; }
+
+  [data-status="running"] > .assistant-icon .codex-lines path,
+  [data-status="running"] > .assistant-icon .codex-chevron {
+    animation: codex-draw 1.4s linear infinite;
+  }
+  [data-status="running"] > .assistant-icon .codex-chevron {
+    animation-delay: -.15s;
   }
   [data-status="running"] > .assistant-icon .codex-cursor {
-    animation: blink 0.7s ease-in-out infinite;
+    animation: codex-type 1.4s linear infinite;
   }
-  [data-status="waiting"] > .assistant-icon .ico {
-    animation: pulse 1.4s ease-in-out infinite;
+  [data-status="waiting"] > .assistant-icon g path {
+    animation: assistant-wait 2s linear infinite;
   }
+  .activity-lines path {
+    animation: activity-draw .96s linear infinite;
+  }
+  .activity-lines path:nth-child(2) { animation-delay: -.64s; }
+  .activity-lines path:nth-child(3) { animation-delay: -.32s; }
 }
-@keyframes claude-turn {
-  0% { transform: rotate(0); }
-  25% { transform: rotate(90deg) scale(.84); }
-  50% { transform: rotate(180deg); }
-  75% { transform: rotate(270deg) scale(.84); }
-  100% { transform: rotate(360deg); }
+@keyframes claude-draw {
+  0%, 100% { stroke-dashoffset: 54; }
+  40%, 54% { stroke-dashoffset: 0; }
+}
+@keyframes codex-draw {
+  0% { stroke-dashoffset: 116; }
+  42%, 70% { stroke-dashoffset: 0; }
+  100% { stroke-dashoffset: -116; }
 }
 @keyframes codex-type {
-  0%, 100% { transform: translateX(-1px); }
-  50% { transform: translateX(1px); }
+  0%, 22%, 100% { stroke-dashoffset: 130; }
+  42%, 56%, 80% { stroke-dashoffset: 0; }
+  68% { stroke-dashoffset: 75; }
+}
+@keyframes assistant-wait {
+  0%, 34%, 62%, 100% { stroke-dashoffset: 0; }
+  17%, 48% { stroke-dashoffset: 42; }
+}
+@keyframes activity-draw {
+  0%, 100% { stroke-dashoffset: 78; }
+  50% { stroke-dashoffset: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  [data-status="running"] > .assistant-icon {
-    position: relative;
-  }
   [data-status="running"] > .assistant-icon::after {
     content: "";
     position: absolute;

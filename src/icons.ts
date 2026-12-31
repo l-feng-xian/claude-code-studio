@@ -1,9 +1,30 @@
 // Lightweight inline SVG icon set. No icon font, no external requests.
+// Both cloud strokes start on the left, so the outline draws in one direction.
+const cloudTop = "M1.2 14C1.2 12 2.3 10.2 4.1 9.2C5 5.5 7.5 3.4 11.1 3.4C14.4 3.4 16.7 5 18 7.6C21 8.3 22.8 10.8 22.8 14";
+const cloudBottom = "M1.2 14C1.2 18 3.7 20.6 7.1 20.6H16.6C20.2 20.6 22.8 18 22.8 14";
 const P: Record<string, string> = {
-  claude: `<path fill="currentColor" d="M10.3 9.5 8 2.2Q7.7 1.3 8.6 1l.6-.2q.8-.2 1 .7l1.6 7.8L13 1.9q.2-.9 1.1-.7l.8.2q.7.2.4 1.1l-2 7.3 5.3-6.1q.6-.7 1.2-.1l.6.6q.5.6-.1 1.2L14.4 11l7.4-2.7q.9-.3 1.1.5l.2.7q.2.8-.7 1l-7.8 1.7 7.2 1.3q1 .2.7 1.1l-.2.7q-.2.7-1 .5l-7.2-2.3 6.1 5q.7.6.1 1.3l-.6.6q-.6.6-1.2-.1l-5.6-5.9 2.7 7q.4.9-.5 1.2l-.9.3q-.7.2-.9-.6l-1.8-7.7-1.2 7.5q-.1.9-1 .7l-.9-.2q-.7-.2-.4-1.1l2.1-7.4-5.3 6.1q-.6.7-1.3.1l-.6-.6q-.5-.6.2-1.2l6-5.5-7.4 2.6q-.8.3-1-.5l-.2-.8q-.2-.8.7-1l7.7-1.7-7.2-1.4q-.9-.2-.6-1l.2-.8q.2-.7 1-.5l7.3 2.4L3.5 5q-.7-.6-.1-1.2l.6-.6q.6-.6 1.2.1Z"/>`,
-  codex: `<path fill="currentColor" d="M6.2 21C2.7 21 .6 18.4.6 15c0-2.4 1-4.3 2.9-5.6C4.2 5.7 7.2 3 11.2 3c3.2 0 5.5 1.4 7 4.1 3 .7 5.2 3.4 5.2 6.8 0 4.2-2.6 7.1-6.6 7.1Z"/>
-    <g class="codex-prompt" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="m6.5 9.5 3.5 3.1-3.5 3.1"/><path class="codex-cursor" d="M13 15.7h4.5"/>
+  // Each paired path has two equal strokes, normalized to 100 units each.
+  claude: `<g class="claude-rays" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round">
+      <path pathLength="200" d="M12 12 1.9 9.3M12 12 1.9 14.7"/>
+      <path pathLength="200" d="M12 12 4.6 4.6M12 12 4.6 19.4"/>
+      <path pathLength="200" d="M12 12 9.3 1.9M12 12 9.3 22.1"/>
+      <path pathLength="200" d="M12 12 14.7 1.9M12 12 14.7 22.1"/>
+      <path pathLength="200" d="M12 12 19.4 4.6M12 12 19.4 19.4"/>
+      <path pathLength="200" d="M12 12 22.1 9.3M12 12 22.1 14.7"/>
+    </g>`,
+  codex: `<path class="codex-cloud" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-opacity=".48" d="${cloudTop} ${cloudBottom}"/>
+    <g class="codex-lines" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+      <path pathLength="100" d="${cloudTop}"/>
+      <path pathLength="100" d="${cloudBottom}"/>
+    </g>
+    <g class="codex-prompt" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path class="codex-chevron" pathLength="100" d="m6.5 9.5 3.5 3.1-3.5 3.1"/>
+      <path class="codex-cursor" pathLength="100" d="M13 15.7h4.5"/>
+    </g>`,
+  activityLines: `<g class="activity-lines" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round">
+      <path pathLength="200" d="M5 12V6M5 12v6"/>
+      <path pathLength="200" d="M12 12V3M12 12v9"/>
+      <path pathLength="200" d="M19 12V6M19 12v6"/>
     </g>`,
   spark: `<path d="M12 2.6v18.8M2.6 12h18.8M5.35 5.35l13.3 13.3M18.65 5.35L5.35 18.65" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>`,
   plus: `<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,

@@ -1,7 +1,7 @@
 {
   "name": "claude-code-studio",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.4.1",
   "type": "module",
   "description": "A fast, low-memory desktop workbench for Claude Code and Codex",
   "scripts": {

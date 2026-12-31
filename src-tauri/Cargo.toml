@@ -1,6 +1,6 @@
 [package]
 name = "claude-code-studio"
-version = "1.4.0"
+version = "1.4.1"
 description = "A fast, low-memory desktop workbench for Claude Code and Codex"
 authors = ["Claude Code Studio"]
 license = "MIT"

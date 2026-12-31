@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Git Graph refresh regression</title>
+<link rel="stylesheet" href="../src/styles/base.css">
+<link rel="stylesheet" href="../src/styles/gitgraph.css">
+<div id="git-view" style="height:540px" hidden></div>
+<div id="popover-root"></div>
+<output id="result">Running</output>
+<!-- Run via the Vite dev server at /tests/gitgraph.browser.html. No real Git commands. -->
+<script type="module">
+import { api } from "../src/backend";
+import { initGitGraph, openGitGraph } from "../src/gitgraph";
+import { state, emit, on } from "../src/state";
+
+// Isolate repository preferences and commit drafts from the developer's UI.
+Object.defineProperty(window, "localStorage", { value: { getItem: () => null, setItem() {} } });
+const $ = selector => document.querySelector(selector);
+const check = (ok, message) => { if (!ok) throw Error(message); };
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const view = $("#git-view");
+const repo = { root: "D:/example", projectPath: "D:/example", name: "example" };
+const commits = Array.from({ length: 120 }, (_, i) => ({
+  hash: "hash" + i, parents: i < 119 ? ["hash" + (i + 1)] : [], author: "demo",
+  commitTime: 1700000000, authorTime: 1700000000, subject: "change " + i,
+}));
+const snapshot = {
+  ...repo, head: { branch: "main", hash: commits[0].hash }, commits, localBranches: [],
+  remoteBranches: [], tags: [], stashes: [], remotes: [], dirty: true, workingCount: 1,
+};
+let scans = 0, details = 0, file = "first.txt";
+const pending = [];
+api.gitListRepos = async () => { scans++; return [repo]; };
+api.gitGraphLoad = () => new Promise((resolve, reject) => pending.push({ resolve, reject }));
+api.gitWorkingDetails = async () => ({ files: [{ status: "M", rawStatus: " M", path: file }] });
+api.gitCommitDetails = async (_, hash) => {
+  details++;
+  return { commit: { ...commits.find(c => c.hash === hash), body: "" }, files: [] };
+};
+const finish = async () => { pending.shift().resolve(structuredClone(snapshot)); await tick(); };
+function switchAway() { state.active = null; emit("active"); }
+
+try {
+  state.projects = [{ id: "p", name: repo.name, path: repo.root }];
+  initGitGraph();
+  on("active", () => { view.hidden = state.active?.kind !== "git"; });
+  openGitGraph();
+  await tick();
+  check(scans === 1 && pending.length === 1, "duplicate initial loads");
+  await finish();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true }));
+  const find = $(".gg-find-input"), msg = $(".gg-sc-msg"), list = $(".gg-list");
+  find.value = "change 2";
+  find.dispatchEvent(new Event("input"));
+  msg.value = "draft";
+  msg.dispatchEvent(new Event("input"));
+  list.scrollTop = 560;
+  list.dispatchEvent(new Event("scroll"));
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  $('.gg-row[data-key="hash22"]').click();
+  await tick();
+  const row = $(".gg-row.selected"), panel = $(".gg-di");
+  const observer = new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node.nodeType === 1 && (node.matches(".gg-state,.gg-d-loading") || node.querySelector(".gg-state,.gg-d-loading"))) flashes++;
+    }
+  });
+  let flashes = 0;
+  observer.observe(view, { childList: true, subtree: true });
+  switchAway(); openGitGraph(); switchAway(); openGitGraph();
+  await tick();
+  check(scans === 1 && pending.length === 1 && list.isConnected, "rapid switches restarted loading");
+  await finish();
+  check(row.isConnected && panel.isConnected && details === 1, "unchanged view rebuilt");
+  check(list.scrollTop === 560 && find.value === "change 2", "scroll or search lost");
+  switchAway(); openGitGraph();
+  file = "next.txt";
+  await finish();
+  check(row.isConnected && $(".gg-sf-name").textContent === file, "file-only update");
+  switchAway(); openGitGraph();
+  snapshot.head.branch = "develop";
+  snapshot.commits.unshift({ ...commits[0], hash: "new", parents: ["hash0"], subject: "change 200" });
+  msg.focus();
+  msg.setSelectionRange(2, 2);
+  list.scrollTop = 610;
+  await finish();
+  check($(".gg-sc-branch").textContent === "develop" && $(".gg-row.selected")?.dataset.key === "hash22", "branch or selection stale");
+  check(list.isConnected && list.scrollTop === 610 && find.isConnected && $(".gg-find-count").textContent === "? / 12", "list or matches reset");
+  check(document.activeElement === msg && msg.selectionStart === 2 && msg.value === "draft", "commit input interrupted");
+  switchAway(); openGitGraph();
+  pending.shift().reject(Error("simulated failure"));
+  await tick();
+  check(list.isConnected && !$(".gg-state"), "refresh error removed graph");
+  switchAway(); openGitGraph();
+  const stale = pending.shift();
+  $(".gg-topbar [data-gg-op=refresh]").click();
+  snapshot.head.branch = "newer";
+  await finish();
+  stale.resolve({ ...snapshot, head: { branch: "stale" } });
+  await tick();
+  check($(".gg-sc-branch").textContent === "newer", "late request overwrote the current graph");
+  check(!flashes && list.isConnected && details === 1, "loading flash or duplicate details");
+  observer.disconnect();
+  switchAway(); openGitGraph();
+  const oldRepo = pending.shift();
+  state.projects = [{ id: "other", name: "other", path: "D:/other" }];
+  api.gitListRepos = async () => [{ name: "other", projectPath: "D:/other", root: "D:/other" }];
+  switchAway(); openGitGraph();
+  await tick();
+  pending.shift().resolve({ ...snapshot, root: "D:/other", head: { branch: "other" } });
+  await tick();
+  oldRepo.resolve(snapshot);
+  await tick();
+  check($(".gg-sc-branch").textContent === "other" && !$(".gg-row.selected"), "stale repository or selection");
+  $("#result").textContent = "PASS";
+} catch (error) {
+  $("#result").textContent = "FAIL " + error.stack;
+}
+</script>

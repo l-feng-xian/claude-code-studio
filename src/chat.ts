@@ -1218,7 +1218,7 @@ function renderTranscript(forceBottom: boolean, _anchorBottom: number | null): v
 
 function renderHistoryLoading(): HTMLElement {
   const wrap = el("div", "history-loading");
-  wrap.innerHTML = `<div class="spinner"></div><div>正在载入历史会话…</div>`;
+  wrap.innerHTML = `${ico("activityLines")}<div>正在载入历史会话…</div>`;
   return wrap;
 }
 
@@ -1273,7 +1273,7 @@ function insertBadgeInfo(step: Step): { text: string; cls: string } | null {
 function insertBadgeEl(info: { text: string; cls: string }): HTMLElement {
   const badge = el("div", `user-insert-badge ${info.cls}`);
   const ic = el("span", "uib-ico");
-  ic.innerHTML = ico(info.cls === "done" ? "cornerDown" : info.cls === "error" ? "alert" : "spark");
+  ic.innerHTML = ico(info.cls === "done" ? "cornerDown" : info.cls === "error" ? "alert" : "activityLines");
   badge.append(ic, el("span", "uib-text", info.text));
   return badge;
 }
@@ -1388,7 +1388,9 @@ function renderAssistantStep(
   const wrap = el("div", `t-step${isFirstInGroup ? " group-start" : ""}${isLastInGroup ? " group-end" : ""}${step.error ? " error" : ""}`);
   wrap.dataset.stepKey = step.key;
   const rail = el("div", "t-rail");
-  const dot = el("span", `t-dot ${dotClass(rt, step)}`);
+  const status = dotClass(rt, step);
+  const dot = el("span", `t-dot ${status}`);
+  if (status === "active") dot.innerHTML = ico("activityLines");
   rail.appendChild(dot);
   const content = el("div", "t-content");
   // Reply actions (copy / bookmark / quote) and the time share one row above the message.
@@ -1439,7 +1441,7 @@ function renderThinking(step: Step, block: ThinkingBlock, idx: number): HTMLElem
   const label = live
     ? "正在思考…"
     : `思考了 ${formatDurationCn(step.thinkingDurationMs || Math.max(1000, block.text.length * 8))}`;
-  summary.innerHTML = `<span class="think-ico${live ? " live" : ""}">${ico("thought")}</span><span class="think-label"></span>${ico("chevronRight", "think-chev")}`;
+  summary.innerHTML = `<span class="think-ico${live ? " live" : ""}">${ico(live ? "activityLines" : "thought")}</span><span class="think-label"></span>${ico("chevronRight", "think-chev")}`;
   (summary.querySelector(".think-label") as HTMLElement).textContent = label;
   const pre = el("pre", live ? "think-text think-live-text" : "think-text", block.text);
   pre.dataset.blockIdx = String(idx);
@@ -2012,7 +2014,7 @@ function renderToolCard(rt: SessionRuntime, tab: SessionTab, tool: ToolBlock, ct
   head.setAttribute("aria-expanded", visibleOpen ? "true" : "false");
 
   const dot = el("span", `tool-dot ${statusKey}`);
-  if (statusKey === "preparing" || statusKey === "pending") dot.innerHTML = `<span class="mini-spin"></span>`;
+  if (statusKey === "preparing" || statusKey === "pending") dot.innerHTML = ico("activityLines");
   else if (statusKey === "done") dot.innerHTML = ico("check");
   else if (statusKey === "error") dot.innerHTML = ico("close");
   else if (statusKey === "waiting") dot.innerHTML = ico("shield");
@@ -2596,7 +2598,7 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   const allow = el("button", "btn btn-primary perm-allow");
   allow.type = "button";
   const allowText = tool === "Codex 本轮额外权限" ? "允许本轮使用" : "允许一次";
-  allow.innerHTML = `${submitting ? `<span class="mini-spin"></span>` : ico("check")}<span>${submitting ? "正在提交…" : allowText}</span>`;
+  allow.innerHTML = `${ico(submitting ? "activityLines" : "check")}<span>${submitting ? "正在提交…" : allowText}</span>`;
   allow.disabled = submitting;
   allow.addEventListener("click", () => void respondPermission(tab, item, "once"));
   actions.appendChild(allow);
@@ -2665,7 +2667,7 @@ function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, 
     const all = questions.length > 0 && questions.every((q, qi) => isAnswered(qi));
     const missing = questions.reduce((n, q, qi) => n + (isAnswered(qi) ? 0 : 1), 0);
     submit.disabled = submitting || !all;
-    submit.innerHTML = `${submitting ? `<span class="mini-spin"></span>` : ico("check")}<span>${submitting ? "正在提交…" : "提交回答"}</span>`;
+    submit.innerHTML = `${ico(submitting ? "activityLines" : "check")}<span>${submitting ? "正在提交…" : "提交回答"}</span>`;
     hint.textContent = submitting
       ? "正在提交回答…"
       : all
@@ -3017,7 +3019,7 @@ function openTasksPanel(anchor: HTMLElement): void {
       row.type = "button";
       row.title = "跳转到启动它的工具卡片";
       const ic = el("span", `task-ico ${t.status}`);
-      ic.innerHTML = t.status === "running" ? `<span class="mini-spin"></span>` : ico(t.kind === "agent" ? "fork" : "terminal");
+      ic.innerHTML = ico(t.status === "running" ? "activityLines" : t.kind === "agent" ? "fork" : "terminal");
       const body = el("span", "task-body");
       const line1 = el("span", "task-line1");
       line1.appendChild(el("span", "task-label", t.label || (t.kind === "agent" ? "子代理" : "命令")));
@@ -3325,7 +3327,7 @@ function appendSubagentActivity(container: HTMLElement, st: SubagentState | unde
     for (const t of st.tools.slice(-14)) {
       const row = el("div", `subagent-tool ${t.status}`);
       const ic = el("span", "subagent-tool-ico");
-      ic.innerHTML = t.status === "running" ? `<span class="mini-spin"></span>` : t.status === "error" ? ico("close") : ico("check");
+      ic.innerHTML = ico(t.status === "running" ? "activityLines" : t.status === "error" ? "close" : "check");
       row.appendChild(ic);
       row.appendChild(el("span", "subagent-tool-name", t.name));
       if (t.target) row.appendChild(el("span", "subagent-tool-target", ` ${truncate(t.target.replace(/\s+/g, " "), 76)}`));
