@@ -208,7 +208,8 @@ export function confirmDialog(opts: {
         finish(false);
       } else if (ev.key === "Enter") {
         ev.preventDefault();
-        finish(true);
+        // A destructive action requires explicit focus on its confirmation button.
+        finish(!opts.danger || document.activeElement === ok);
       }
     };
     cancel.addEventListener("click", () => finish(false));

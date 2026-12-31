@@ -90,7 +90,7 @@ export function openAppSettings(anchor: HTMLElement, mountUpdate: (group: HTMLEl
         addToggle(reading, "focusView", "eye", "purple", "专注视图", "默认折叠工具调用和活动记录，可随时展开。");
         addToggle(reading, "pinPrompt", "pin", "green", "置顶提问", "滚动时固定当前提问，点击可回到原文。");
         addToggle(reading, "showTimestamps", "clock", "amber", "消息时间戳", "在消息旁显示发送时间。");
-        addToggle(group(page, "通知"), "systemNotifications", "bell", "blue", "系统通知", "任务完成或需要你确认时通知，点击可回到会话。");
+        addToggle(group(page, "通知"), "systemNotifications", "bell", "blue", "系统通知", "任务完成时通知。应用在后台时，提问和审批也会提醒，点击可跳到对应会话。");
       } else if (key === "environment") {
         unmountEnvironment = mountEnvironment(page);
       } else {

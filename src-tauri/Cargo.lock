@@ -444,7 +444,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "claude-code-studio"
-version = "1.3.1"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "notify-rust",
@@ -456,6 +456,8 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tauri-winrt-notification",
+ "tempfile",
 ]
 
 [[package]]

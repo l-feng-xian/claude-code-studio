@@ -2,6 +2,7 @@ import { providerLabel } from "./settings";
 import { api } from "./backend";
 import { fileIcon, ico } from "./icons";
 import { newSession } from "./tabs";
+import { confirmDiscardEdits } from "./fileEditor";
 import { disposeSession, loadHistory } from "./session";
 import {
   activeSessionTab,
@@ -563,6 +564,7 @@ export async function removeProject(project: Project): Promise<void> {
   const doomedFiles = [...state.fileTabs.values()]
     .filter((f) => f.projectId === project.id || isPathInside(project.path, f.path))
     .map((f) => f.id);
+  if (!(await confirmDiscardEdits(doomedFiles))) return;
   for (const id of doomedSessions) removeSessionTab(id);
   for (const id of doomedFiles) state.fileTabs.delete(id);
   state.tabOrder = state.tabOrder.filter((r) => !(r.kind === "session" ? doomedSessions.includes(r.id) : doomedFiles.includes(r.id)));

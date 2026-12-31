@@ -552,16 +552,8 @@ body[data-theme="light"] .timeline-group {
   padding: 2px 0 12px 26px;
   margin-top: -2px;
 }
-.working-spark {
-  display: inline-flex;
-  flex: none;
-  margin-top: 3px;
-  color: var(--accent);
-  animation: pulse 1.3s ease-in-out infinite;
-}
-.working-spark .ico {
-  width: 14px;
-  height: 14px;
+.working-row .assistant-icon {
+  margin-top: calc(.75em - 8px);
 }
 .working-body {
   display: flex;
@@ -580,8 +572,7 @@ body[data-theme="light"] .timeline-group {
   color: var(--accent);
   font-weight: 500;
 }
-/* While Claude waits for the user's confirmation the verb is not a spinner word. */
-.working-row.waiting .working-verb {
+.working-row[data-status="waiting"] .working-verb {
   color: var(--amber);
 }
 .working-meta {

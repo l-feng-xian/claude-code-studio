@@ -629,6 +629,9 @@ body[data-theme="light"] .modal-overlay {
   margin-bottom: 8px;
 }
 .modal-message {
+  overflow-wrap: anywhere;
+  max-height: 60vh;
+  overflow-y: auto;
   font-size: 13px;
   line-height: 1.65;
   color: var(--text-2);

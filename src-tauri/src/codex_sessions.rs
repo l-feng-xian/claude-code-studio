@@ -1,4 +1,4 @@
-//! Read native Codex rollouts without starting a CLI or modifying Codex's files.
+//! Scan and import native Codex rollouts read-only. Permanent deletion is explicit.
 use crate::{fsops, history::History};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -101,9 +101,14 @@ struct Rollout {
     archived: bool,
 }
 
-fn summary(path: PathBuf, archived: bool, names: &HashMap<String, String>) -> Option<Rollout> {
-    let file = File::open(&path).ok()?;
-    let meta = file.metadata().ok()?;
+fn summary(
+    path: PathBuf,
+    archived: bool,
+    names: &HashMap<String, String>,
+    only_id: Option<&str>,
+) -> io::Result<Option<Rollout>> {
+    let file = File::open(&path)?;
+    let meta = file.metadata()?;
     let mut result: Option<Rollout> = None;
     // Only sample the start when the native title index has no entry.
     lines(file.take(512 * 1024), |line| {
@@ -120,7 +125,8 @@ fn summary(path: PathBuf, archived: bool, names: &HashMap<String, String>) -> Op
             let Some(id) = p["id"].as_str() else {
                 return false;
             };
-            if id.len() != 36
+            if only_id.is_some_and(|wanted| wanted != id)
+                || id.len() != 36
                 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
                 || p["source"].get("subagent").is_some()
                 || p["source"] == "subagent"
@@ -137,7 +143,7 @@ fn summary(path: PathBuf, archived: bool, names: &HashMap<String, String>) -> Op
                 .get(id)
                 .cloned()
                 .unwrap_or_else(|| format!("Codex 会话 {}", &id[..8]));
-            let need_title = !names.contains_key(id);
+            let need_title = only_id.is_none() && !names.contains_key(id);
             result = Some(Rollout {
                 path: path.clone(),
                 id: id.into(),
@@ -150,19 +156,25 @@ fn summary(path: PathBuf, archived: bool, names: &HashMap<String, String>) -> Op
             return need_title;
         }
         true
-    })
-    .ok()?;
-    result
+    })?;
+    Ok(result)
 }
 
-fn discover(home: &Path) -> HashMap<String, Rollout> {
-    let names = titles(home);
-    let mut found = HashMap::new();
+fn visit_rollouts(
+    home: &Path,
+    only_id: Option<&str>,
+    mut visit: impl FnMut(Rollout),
+) -> Result<(), String> {
+    let names = if only_id.is_some() { HashMap::new() } else { titles(home) };
     for (dir, archived) in [("sessions", false), ("archived_sessions", true)] {
         let mut pending = vec![home.join(dir)];
         while let Some(dir) = pending.pop() {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if only_id.is_some() && e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("无法读取 Codex 会话目录：{e}"));
+                }
+                Err(_) => continue,
             };
             for entry in entries.flatten() {
                 let Ok(kind) = entry.file_type() else {
@@ -172,14 +184,43 @@ fn discover(home: &Path) -> HashMap<String, Rollout> {
                 if kind.is_dir() {
                     pending.push(path);
                 } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-                    if let Some(row) = summary(path, archived, &names) {
-                        found.entry(row.id.clone()).or_insert(row);
+                    match summary(path, archived, &names, only_id) {
+                        Ok(Some(row)) => visit(row),
+                        Err(e) if only_id.is_some() && e.kind() != io::ErrorKind::NotFound => {
+                            return Err(format!("无法核对 Codex 会话记录：{e}"));
+                        }
+                        _ => {}
                     }
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn discover(home: &Path) -> HashMap<String, Rollout> {
+    let mut found = HashMap::new();
+    let _ = visit_rollouts(home, None, |row| {
+        found.entry(row.id.clone()).or_insert(row);
+    });
     found
+}
+
+pub(crate) fn deletion_files(home: &Path, thread: &str, cwd: &str) -> Result<Vec<PathBuf>, String> {
+    // The thread id comes from Studio's database, never from a client-supplied path.
+    // A duplicate in archived_sessions must not reappear in a later scan.
+    let mut matches = Vec::new();
+    visit_rollouts(home, Some(thread), |row| matches.push(row))?;
+    let mut files = Vec::new();
+    for row in matches {
+        let expected = fs::canonicalize(cwd).map_err(|e| format!("无法核对 Codex 工作目录：{e}"))?;
+        if fs::canonicalize(&row.project).ok().as_ref() != Some(&expected) {
+            return Err("Codex 线程的工作目录不匹配，已取消删除".into());
+        }
+        fsops::check_session_file(home, &row.path)?;
+        files.push(row.path);
+    }
+    Ok(files)
 }
 
 pub fn scan(sessions: &mut Vec<Value>) -> usize {
@@ -464,6 +505,13 @@ mod tests {
         assert_eq!(scan[0]["source"], "mixed");
         assert_eq!(scan[1]["source"], "codex");
         assert!(scan.iter().all(|s| s["nativeCodex"].is_null()));
+        fsops::delete_history(&db, &project, ID, &dir.join("claude"), Some(&dir)).unwrap();
+        let mut rescanned = Vec::new();
+        db.list(None, &mut rescanned).unwrap();
+        add_to_scan(&mut rescanned, discover(&dir));
+        assert_eq!(rescanned.len(), 1);
+        assert_eq!(rescanned[0]["threadId"], OTHER);
+        assert!(archive.join("other.jsonl").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "claude-code-studio"
-version = "1.3.1"
+version = "1.4.0"
 description = "A fast, low-memory desktop workbench for Claude Code and Codex"
 authors = ["Claude Code Studio"]
 license = "MIT"
@@ -17,12 +17,18 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
-notify-rust = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
 base64 = "0.22"
+tempfile = "3"
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
+
+[target.'cfg(not(windows))'.dependencies]
+notify-rust = "4"
 
 [profile.release]
 opt-level = "s"

@@ -49,45 +49,59 @@ fn ensure_toast_identity() {
     }
 }
 
-/// 会话任务完成时发送系统级通知；点击通知后唤起窗口并定位到对应会话。
+/// Bind the target to this notification, independent of the currently selected tab.
 #[tauri::command]
-fn notify_task_done(
+async fn notify_task_done(
     app: tauri::AppHandle,
     tab_id: String,
     title: String,
     body: String,
+    request_id: Option<String>,
 ) -> Result<(), String> {
-    std::thread::Builder::new()
-        .name("ccs-notify".into())
-        .spawn(move || {
-            ensure_toast_identity();
+    let interactive = request_id.is_some();
+    let activate = move || {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+            let _ = app.emit("cc://notification-click", serde_json::json!({
+                "tabId": tab_id, "requestId": request_id
+            }));
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            use tauri_winrt_notification::{Duration, Toast};
+            // Keep activation independent of banner dismissal. A timeout is not
+            // a click, and we don't need a waiting thread for every open toast.
+            let toast = Toast::new("com.claudecodestudio.app").title(&title).text1(&body);
+            let toast = if interactive {
+                toast.duration(Duration::Long).add_button("查看会话", "open")
+            } else {
+                toast.sound(None)
+            };
+            toast.on_activated(move |_| {
+                activate();
+                Ok(())
+            }).show().map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            use notify_rust::NotificationResponse;
             let mut n = notify_rust::Notification::new();
             n.summary(&title).body(&body).appname("Claude Code Studio");
-            #[cfg(windows)]
-            n.app_id("com.claudecodestudio.app");
-            match n.show() {
-                Ok(handle) => {
-                    let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
-                        if matches!(
-                            resp,
-                            notify_rust::NotificationResponse::Default | notify_rust::NotificationResponse::Action(_)
-                        ) {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
-                            let _ = app.emit("cc://notification-click", serde_json::json!({ "tabId": tab_id }));
-                        }
-                    });
-                }
-                Err(e) => {
-                    eprintln!("[notify] {e}");
-                }
+            if interactive {
+                n.action("open", "查看会话");
             }
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+            let handle = n.show().map_err(|e| e.to_string())?;
+            handle.wait_for_response(|resp: &NotificationResponse| {
+                if matches!(resp, NotificationResponse::Default | NotificationResponse::Action(_)) {
+                    activate();
+                }
+            }).map_err(|e| e.to_string())
+        }
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Trim WebView2's baseline footprint (mostly its GPU/compositor process) for
@@ -144,6 +158,7 @@ pub fn run() {
             fsops::list_dir,
             fsops::search_files,
             fsops::list_sessions,
+            fsops::delete_session,
             fsops::import_vscode_sessions,
             fsops::scan_local_sessions,
             codex_sessions::import_codex_sessions,

@@ -12,6 +12,12 @@ pub(crate) trait Transport {
 
 type Result<T> = std::result::Result<T, String>;
 
+enum RequestKind {
+    Decision,
+    Questions,
+    Permissions(Value),
+}
+
 pub struct Codex {
     db: History,
     cfg: SessionConfig,
@@ -21,7 +27,7 @@ pub struct Codex {
     turn: Option<String>,
     model: String,
     pending: HashMap<String, Value>,
-    approvals: HashMap<String, Value>,
+    approvals: HashMap<String, (Value, RequestKind)>,
     last_text: String,
     compacting: bool,
     usage: Option<Value>,
@@ -156,7 +162,7 @@ mod tests {
         assert_eq!(init["session_id"], "studio");
         let ask = rx.try_recv().unwrap();
         bridge
-            .approve(&sent, ask["request_id"].as_str().unwrap(), false)
+            .respond(&sent, ask["request_id"].as_str().unwrap(), &json!({"behavior":"deny"}))
             .unwrap();
         let messages = sent.borrow();
         let start = messages
@@ -212,6 +218,47 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn interactive_requests_route_by_id_and_resolve_once() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let cfg = serde_json::from_value(json!({
+            "provider":"codex","tabId":"tab","cwd":"project","conversationId":"studio"
+        })).unwrap();
+        let db = History::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut bridge = Codex::new(db, &cfg).unwrap();
+        bridge.thread = Some("native".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = json!({"method":"item/tool/requestUserInput","id":1,"params":{
+            "threadId":"native","questions":[{"id":"q","question":"Which?"}]
+        }});
+        bridge.receive(&sent, ask.clone(), &tx).unwrap();
+        let card = rx.try_recv().unwrap();
+        assert_eq!(card["request"]["tool_name"], "AskUserQuestion");
+        let key = card["request_id"].as_str().unwrap();
+        let answer = json!({"behavior":"allow","updatedInput":{"answers":{"q":"A"}}});
+        bridge.respond(&sent, key, &answer).unwrap();
+        assert_eq!(sent.borrow()[0], json!({"id":1,"result":{"answers":{"q":{"answers":["A"]}}}}));
+        assert!(bridge.respond(&sent, key, &answer).is_err());
+        bridge.receive(&sent, ask, &tx).unwrap();
+        let _ = rx.try_recv().unwrap();
+        bridge.receive(&sent, json!({"method":"serverRequest/resolved",
+            "params":{"threadId":"native","requestId":1}}), &tx).unwrap();
+        assert_eq!(rx.try_recv().unwrap()["type"], "control_cancel_request");
+        assert!(bridge.respond(&sent, key, &answer).is_err());
+        for allowed in [false, true] {
+            let profile = json!({"network":{"enabled":true}});
+            bridge.receive(&sent, json!({"method":"item/permissions/requestApproval","id":2,
+                "params":{"threadId":"native","permissions":profile}}), &tx).unwrap();
+            let card = rx.try_recv().unwrap();
+            bridge.respond(&sent, card["request_id"].as_str().unwrap(),
+                &json!({"behavior":if allowed {"allow"} else {"deny"}})).unwrap();
+            let sent = sent.borrow();
+            let result = &sent.last().unwrap()["result"];
+            assert_eq!(result["permissions"], if allowed {profile} else {json!({})});
+            assert_eq!(result["scope"], "turn");
+        }
     }
 
     #[test]
@@ -396,9 +443,33 @@ impl Codex {
         h.write_json(&json!({"method":"turn/interrupt","id":"stop","params":{"threadId":self.thread,"turnId":turn}}))
     }
 
-    pub fn approve(&mut self, h: &impl Transport, key: &str, allow: bool) -> Result<()> {
-        let id = self.approvals.remove(key).ok_or("审批请求已结束")?;
-        h.write_json(&json!({"id":id,"result":{"decision":if allow {"accept"} else {"decline"}}}))
+    pub fn respond(&mut self, h: &impl Transport, key: &str, response: &Value) -> Result<()> {
+        let (id, kind) = self.approvals.get(key).ok_or("请求已结束")?;
+        let allow = response["behavior"] == "allow";
+        let result = match kind {
+            RequestKind::Decision => json!({"decision":if allow {"accept"} else {"decline"}}),
+            RequestKind::Questions => {
+                let mut answers = serde_json::Map::new();
+                if allow {
+                    let values = response["updatedInput"]["answers"].as_object().ok_or("缺少回答")?;
+                    for (key, answer) in values {
+                        answers.insert(key.clone(), json!({"answers":[answer]}));
+                    }
+                }
+                json!({"answers":answers})
+            }
+            // Only grant the profile shown in this request, limited to this turn.
+            RequestKind::Permissions(profile) => {
+                if allow {
+                    json!({"permissions":profile,"scope":"turn"})
+                } else {
+                    json!({"permissions":{},"scope":"turn"})
+                }
+            }
+        };
+        h.write_json(&json!({"id":id,"result":result}))?;
+        self.approvals.remove(key);
+        Ok(())
     }
 
     fn accept(&mut self, key: &str, tx: &Sender<Value>) -> Result<()> {
@@ -493,31 +564,42 @@ impl Codex {
             .as_str()
             .is_some_and(|tid| Some(tid) != self.thread.as_deref());
         if !id.is_null() {
-            let file = method == "item/fileChange/requestApproval";
-            if !foreign && (file || method == "item/commandExecution/requestApproval") {
-                let request = format!("codex-{}-{id}", self.id);
-                self.approvals.insert(request.clone(), id.clone());
-                let input = if file {
-                    json!({"grantRoot":p["grantRoot"],"reason":p["reason"]})
-                } else {
-                    json!({"command":p["command"],"cwd":p["cwd"],"network":p["networkApprovalContext"]})
-                };
-                emit(
-                    json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool",
-                    "tool_name":if file {"Codex 文件修改"} else {"Bash"},"input":input,
-                    "tool_use_id":p["itemId"],"description":p["reason"]}}),
-                );
-                return Ok(());
-            }
-            // Unsupported server requests fail closed, without leaving the turn blocked.
-            return h.write_json(
-                &json!({"id":id,"error":{"code":-32601,"message":"Unsupported request"}}),
-            );
+            let (tool, input, kind) = match method {
+                "item/commandExecution/requestApproval" if !foreign => (
+                    "Bash", json!({"command":p["command"],"cwd":p["cwd"],"network":p["networkApprovalContext"]}),
+                    RequestKind::Decision,
+                ),
+                "item/fileChange/requestApproval" if !foreign => (
+                    "Codex 文件修改", json!({"grantRoot":p["grantRoot"],"reason":p["reason"]}),
+                    RequestKind::Decision,
+                ),
+                "item/tool/requestUserInput" if !foreign && p["questions"].as_array().is_some_and(|q| !q.is_empty()) => (
+                    "AskUserQuestion", json!({"questions":p["questions"]}), RequestKind::Questions,
+                ),
+                "item/permissions/requestApproval" if !foreign && p["permissions"].is_object() => (
+                    "Codex 本轮额外权限", json!({"permissions":p["permissions"],"cwd":p["cwd"]}),
+                    RequestKind::Permissions(p["permissions"].clone()),
+                ),
+                _ => return h.write_json(
+                    &json!({"id":id,"error":{"code":-32601,"message":"Unsupported request"}}),
+                ),
+            };
+            let request = format!("codex-{}-{id}", self.id);
+            self.approvals.insert(request.clone(), (id.clone(), kind));
+            emit(json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool",
+                "tool_name":tool,"input":input,"tool_use_id":p["itemId"],"description":p["reason"]}}));
+            return Ok(());
         }
         if foreign {
             return Ok(());
         }
         match method {
+            "serverRequest/resolved" => {
+                let request = format!("codex-{}-{}", self.id, p["requestId"]);
+                if self.approvals.remove(&request).is_some() {
+                    emit(json!({"type":"control_cancel_request","request_id":request}));
+                }
+            }
             "turn/started" if self.compacting => {
                 self.turn = p["turn"]["id"].as_str().map(str::to_owned);
             }

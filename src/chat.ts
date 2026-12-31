@@ -44,7 +44,7 @@ import type {
 } from "./types";
 import { closePopover, copyText, isPopoverOpen, openLightbox, openPopover } from "./ui";
 import { formatBytes, formatClock, formatDurationCn, formatElapsed, imageDataUrl, truncate } from "./util";
-import { getBoolSetting } from "./settings";
+import { getBoolSetting, providerLabel } from "./settings";
 
 let transcriptEl: HTMLElement;
 let approvalDock: HTMLElement;
@@ -92,8 +92,9 @@ interface AskState {
   /** Index of the question shown when there is more than one (the card uses tabs). */
   active: number;
 }
-const askStates = new Map<string, AskState>();
-const denyReasons = new Map<string, string>();
+// Switching to another notification must not lose a partially answered question.
+let askStates = new WeakMap<PermissionItem, AskState>();
+let denyReasons = new WeakMap<PermissionItem, string>();
 
 /* ------------------------------------------------------------------ */
 /* Virtualized transcript state                                        */
@@ -293,7 +294,11 @@ export function initChat(): void {
   });
   on("session-permissions", (p) => {
     const tab = activeSessionTab();
-    if (tab && p?.tabId === tab.id) updateApprovalDock();
+    if (!tab || p?.tabId !== tab.id) return;
+    updateApprovalDock();
+    if (vlist?.tabId === tab.id && vlist.workingEl) {
+      paintWorkingRow(vlist.workingEl, tab, getRuntime(tab.id));
+    }
   });
   on("session-running", () => {
     const tab = activeSessionTab();
@@ -793,7 +798,17 @@ function paintWorkingRow(row: HTMLElement, tab: SessionTab, rt: SessionRuntime):
     // Every task opens on the first tip, like the CLI's ("Tip: Use /btw to ask a side question…").
     workingState = { verb: pickWorkingVerb(), verbAt: now, turn, rotations: 0, tip: 0, tipAt: now };
   }
-  const pendingPermission = rt.permissions.some((p) => p.state === "pending");
+  const pendingPermission = rt.permissions.some(p => p.state === "pending" || p.state === "submitting");
+  const provider = currentProvider(rt, tab);
+  const status = pendingPermission ? "waiting" : "running";
+  // Preserve the animated SVG across streaming updates and timer ticks.
+  if (row.dataset.provider !== provider) {
+    row.dataset.provider = provider;
+    const icon = row.querySelector<HTMLElement>(".assistant-icon")!;
+    icon.innerHTML = ico(provider);
+    icon.setAttribute("aria-label", providerLabel(provider));
+  }
+  if (row.dataset.status !== status) row.dataset.status = status;
   // Rotate the verb while the model works, the way the plugin does (2s, 3s, then every 5s).
   if (rt.running && !pendingPermission && !rt.statusText) {
     const every = WORKING_ROTATE_MS[Math.min(workingState.rotations, WORKING_ROTATE_MS.length - 1)];
@@ -812,8 +827,7 @@ function paintWorkingRow(row: HTMLElement, tab: SessionTab, rt: SessionRuntime):
   const tipEl = row.querySelector<HTMLElement>(".working-tip-text");
   if (verbEl) verbEl.textContent = workingVerbText(rt, pendingPermission);
   if (metaEl) metaEl.textContent = workingMetaText(tab, rt, now);
-  if (tipEl) tipEl.textContent = rt.provider === "codex" ? "Codex · 可在输入框追加指示" : `Tip: ${WORKING_TIPS[workingState.tip]}`;
-  row.classList.toggle("waiting", pendingPermission);
+  if (tipEl) tipEl.textContent = provider === "codex" ? "Codex · 可在输入框追加指示" : `Tip: ${WORKING_TIPS[workingState.tip]}`;
 }
 
 function updateWorkingRow(v: VList, tab: SessionTab, rt: SessionRuntime): void {
@@ -828,7 +842,7 @@ function updateWorkingRow(v: VList, tab: SessionTab, rt: SessionRuntime): void {
   }
   if (!v.workingEl) {
     const working = el("div", "working-row");
-    working.innerHTML = `<span class="working-spark">${ico("spark")}</span>`;
+    working.innerHTML = `<span class="assistant-icon" role="img"></span>`;
     const body = el("div", "working-body");
     const line = el("div", "working-line");
     line.append(el("span", "working-verb"), el("span", "working-meta"));
@@ -2392,11 +2406,11 @@ function buildToolBody(
 /* Approval dock                                                       */
 /* ------------------------------------------------------------------ */
 
-function getAskState(requestId: string): AskState {
-  let s = askStates.get(requestId);
+function getAskState(item: PermissionItem): AskState {
+  let s = askStates.get(item);
   if (!s) {
     s = { selected: new Map(), other: new Map(), active: 0 };
-    askStates.set(requestId, s);
+    askStates.set(item, s);
   }
   return s;
 }
@@ -2410,8 +2424,6 @@ function updateApprovalDock(): void {
   const rt = getRuntime(tab.id);
   const perms = rt.permissions;
   if (!perms.length) {
-    if (askStates.size) askStates.clear();
-    if (denyReasons.size) denyReasons.clear();
     approvalDock.replaceChildren();
     return;
   }
@@ -2443,11 +2455,11 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   const title = el("div", "perm-title");
   if (tool === "ExitPlanMode") title.textContent = "计划已就绪，等待你的确认";
   else if (tool === "EnterPlanMode") title.textContent = "Claude 想先进入计划模式";
-  else if (tool === "AskUserQuestion") title.textContent = "Claude 需要你的回答";
+  else if (tool === "AskUserQuestion") title.textContent = providerLabel(rt.provider) + " 需要你的回答";
   else title.textContent = `${rt.provider === "codex" ? "Codex" : "Claude"} 请求使用 ${toolLabel(tool)}`;
   const sub = el("div", "perm-sub");
   if (tool === "ExitPlanMode") sub.textContent = "接受后将退出计划模式并开始修改文件";
-  else if (tool === "AskUserQuestion") sub.textContent = "选择下面的选项来回答，Claude 会据此继续";
+  else if (tool === "AskUserQuestion") sub.textContent = "请回答下方问题，提交后继续任务";
   else if (item.description || item.reason) sub.textContent = item.description || item.reason || "";
   else if (item.blockedPath) sub.textContent = `涉及路径：${item.blockedPath}`;
   else sub.textContent = "请确认是否允许本次操作";
@@ -2469,7 +2481,7 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   card.appendChild(body);
 
   if (tool === "AskUserQuestion") {
-    buildAskBody(body, tab, item, submitting);
+    buildAskBody(body, tab, item, submitting, rt.provider === "codex");
     return card;
   }
 
@@ -2500,6 +2512,8 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
     const details = rt.provider === "codex" ? [input.command, input.cwd, input.network && JSON.stringify(input.network)].filter(Boolean).join("\n") : input.command;
     const pre = el("pre", "perm-code", String(details ?? ""));
     preview.appendChild(pre);
+  } else if (tool === "Codex 本轮额外权限") {
+    preview.appendChild(el("pre", "perm-code", JSON.stringify(input, null, 2)));
   } else if (tool === "Edit" || tool === "MultiEdit") {
     const p = resolveInputPath(input, project);
     const head2 = el("div", "tool-file-head");
@@ -2545,9 +2559,9 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   const reasonInput = el("input", "perm-reason") as HTMLInputElement;
   reasonInput.type = "text";
   reasonInput.placeholder = "拒绝原因（可选），例如：改用另一种实现方式";
-  reasonInput.value = denyReasons.get(item.requestId) || "";
+  reasonInput.value = denyReasons.get(item) || "";
   reasonInput.disabled = submitting;
-  reasonInput.addEventListener("input", () => denyReasons.set(item.requestId, reasonInput.value));
+  reasonInput.addEventListener("input", () => denyReasons.set(item, reasonInput.value));
   reasonInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
@@ -2581,7 +2595,8 @@ function renderPermissionCard(rt: SessionRuntime, tab: SessionTab, item: Permiss
   }
   const allow = el("button", "btn btn-primary perm-allow");
   allow.type = "button";
-  allow.innerHTML = `${submitting ? `<span class="mini-spin"></span>` : ico("check")}<span>${submitting ? "正在提交…" : "允许一次"}</span>`;
+  const allowText = tool === "Codex 本轮额外权限" ? "允许本轮使用" : "允许一次";
+  allow.innerHTML = `${submitting ? `<span class="mini-spin"></span>` : ico("check")}<span>${submitting ? "正在提交…" : allowText}</span>`;
   allow.disabled = submitting;
   allow.addEventListener("click", () => void respondPermission(tab, item, "once"));
   actions.appendChild(allow);
@@ -2595,28 +2610,28 @@ function descTarget(item: PermissionItem, project?: Project): string {
   return resolveInputPath(item.input, project);
 }
 
-function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, submitting: boolean): void {
+function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, submitting: boolean, codex: boolean): void {
   const input = item.input || {};
   const questions: any[] = Array.isArray(input.questions) ? input.questions : [];
-  const st = getAskState(item.requestId);
+  const st = getAskState(item);
   const card = body.closest(".perm-card") as HTMLElement;
   const submit = el("button", "btn btn-primary ask-submit");
   submit.type = "button";
   const skip = el("button", "btn btn-ghost");
   skip.type = "button";
   skip.textContent = "跳过";
-  skip.title = "跳过问题，让 Claude 自行决定";
+  skip.title = "跳过问题，让助手自行决定";
   skip.disabled = submitting;
   skip.addEventListener("click", () => void respondPermission(tab, item, "deny", { message: "用户跳过了这个问题，请根据你的判断继续。" }));
   const hint = el("div", "ask-hint");
 
   const collectAnswers = (): Record<string, string> => {
-    const answers: Record<string, string> = {};
+    const answers: Record<string, string> = Object.create(null);
     questions.forEach((q, qi) => {
       const other = (st.other.get(qi) || "").trim();
       const selected = [...(st.selected.get(qi) || [])];
       const value = other || selected.join(", ");
-      if (value) answers[String(q.question || `问题 ${qi + 1}`)] = value;
+      if (value) answers[codex ? q.id : String(q.question || `问题 ${qi + 1}`)] = value;
     });
     return answers;
   };
@@ -2652,7 +2667,7 @@ function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, 
     submit.disabled = submitting || !all;
     submit.innerHTML = `${submitting ? `<span class="mini-spin"></span>` : ico("check")}<span>${submitting ? "正在提交…" : "提交回答"}</span>`;
     hint.textContent = submitting
-      ? "正在提交给 Claude…"
+      ? "正在提交回答…"
       : all
         ? "按 Enter 或点击提交"
         : !questions.length
@@ -2717,8 +2732,9 @@ function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, 
     }
     box.appendChild(list);
     const otherInput = el("input", "ask-other") as HTMLInputElement;
-    otherInput.type = "text";
-    otherInput.placeholder = "其他（可选）：直接输入你的回答";
+    otherInput.type = q.isSecret ? "password" : "text";
+    otherInput.autocomplete = "off";
+    otherInput.placeholder = opts.length ? "其他（可选）：直接输入你的回答" : "输入你的回答";
     otherInput.value = st.other.get(qi) || "";
     otherInput.disabled = submitting;
     otherInput.addEventListener("input", () => {
@@ -2732,7 +2748,7 @@ function buildAskBody(body: HTMLElement, tab: SessionTab, item: PermissionItem, 
         if (!submit.disabled) submit.click();
       }
     });
-    box.appendChild(otherInput);
+    if (!codex || !opts.length || q.isOther) box.appendChild(otherInput);
     qBoxes.push(box);
     qWrap.appendChild(box);
   });
@@ -2803,8 +2819,8 @@ export function scrollTranscriptToBottom(): void {
 }
 
 export function clearPermissionUiState(): void {
-  askStates.clear();
-  denyReasons.clear();
+  askStates = new WeakMap();
+  denyReasons = new WeakMap();
 }
 
 

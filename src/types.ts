@@ -566,6 +566,7 @@ export interface FilePreviewData {
   kind: "markdown" | "code" | "text" | "html" | "image" | "pdf" | "audio" | "video" | "binary";
   mime: string;
   text?: string;
+  lossy?: boolean;
   data?: string;
   truncated: boolean;
   lines?: number;

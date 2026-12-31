@@ -2,6 +2,84 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 
+test("permanent deletion requires confirmation, preserves failed deletes and clears only the chosen session", async t => {
+  const vite = await createServer({
+    configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  globalThis.localStorage = { getItem: () => null };
+  globalThis.window = { setTimeout(fn, ms) { if (!ms) fn(); return 1; }, clearTimeout() {} };
+  let dialog, keydown;
+  globalThis.document = {
+    hasFocus: () => true,
+    getElementById: () => ({ appendChild(overlay) { dialog = overlay.children[0]; } }),
+    addEventListener(name, fn) { if (name === "keydown") keydown = fn; },
+    removeEventListener() { keydown = null; },
+    createElement: () => ({
+      children: [], classList: { add() {} }, setAttribute() {},
+      append(...nodes) { this.children.push(...nodes); },
+      appendChild(node) { this.children.push(node); },
+      focus() { document.activeElement = this; },
+      addEventListener(name, fn) { this[name] = fn; },
+    }),
+  };
+  const load = name => vite.ssrLoadModule("/src/" + name + ".ts");
+  const { api } = await load("backend");
+  const { state, buildPersisted, getRuntime, peekRuntime, smScopeKey } = await load("state");
+  const { newSession } = await load("tabs");
+  const { buildViewModel, deleteManagedSession } = await load("sessions");
+  state.projects.push({ id: "p", path: "/project" });
+  const draft = newSession("p");
+  const tab = newSession("p", { conversationId: "abc123", title: "Selected" });
+  const manager = state.sessionManager;
+  manager.archivedIds = ["abc123"];
+  manager.unreadIds = ["abc123"];
+  manager.vscodeOpenIds = ["abc123"];
+  manager.vscodeTitles.abc123 = manager.titles.abc123 = "Selected";
+  manager.sessionProviders.abc123 = "codex";
+  manager.groupsByScope[smScopeKey("/project")] = [{ id: "g", name: "A", sessionIds: ["abc123", draft.id] }];
+  const item = buildViewModel().items.find(s => s.archived);
+  const rt = getRuntime(tab.id);
+  const remove = () => deleteManagedSession(item, "/project");
+  const calls = [];
+  state.initialized = true;
+  let persisted;
+  api.saveState = async data => { persisted = data; };
+  api.sessionStop = async () => {};
+  api.deleteSession = async (...args) => { calls.push(args); throw Error("locked"); };
+  rt.running = true;
+  await remove();
+  assert.equal(dialog, undefined);
+  rt.running = false;
+  const canceled = remove();
+  assert.match(dialog.children[1].textContent, /Selected[\s\S]*无法撤销/);
+  assert.equal(document.activeElement.textContent, "取消");
+  keydown({ key: "Enter", preventDefault() {} });
+  await canceled;
+  assert.equal(calls.length, 0);
+  const confirm = () => dialog.children[2].children[1].click();
+  const failed = remove();
+  confirm();
+  await failed;
+  assert.deepEqual(calls, [["/project", "abc123"]]);
+  assert.ok(state.sessionTabs.has(tab.id));
+  assert.ok(manager.archivedIds.includes("abc123"));
+  api.deleteSession = async (...args) => { calls.push(args); };
+  const deleted = remove();
+  confirm();
+  await deleted;
+  assert.equal(peekRuntime(tab.id), undefined);
+  assert.equal(state.active.id, draft.id);
+  assert.equal(JSON.stringify(buildPersisted()).includes("abc123"), false);
+  assert.deepEqual(persisted, buildPersisted());
+  const discard = deleteManagedSession(buildViewModel().items[0], "/project");
+  confirm();
+  await discard;
+  assert.equal(calls.length, 2);
+  assert.equal(buildViewModel().items.length, 0);
+});
+
 test("selective Codex import registers the project only after native history is saved", async t => {
   const vite = await createServer({
     configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },

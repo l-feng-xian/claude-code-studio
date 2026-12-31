@@ -21,6 +21,8 @@ import {
   IDLE_SLEEP_MS,
   activeSessionTab,
   deleteRuntime,
+  deletingSessions,
+  managedSessionId,
   emit,
   getRuntime,
   isPathInside,
@@ -1197,7 +1199,7 @@ function finishTurn(rt: SessionRuntime, tab: SessionTab, msg: any, success: bool
   }
   if (success) {
     const resultText = typeof msg.result === "string" ? msg.result.trim() : "";
-    if (!wasStopped && tab.id && shouldSystemNotify()) {
+    if (!wasStopped && !rt.historyLoading && tab.id && getBoolSetting("systemNotifications")) {
       const plain = resultText.replace(/\s+/g, " ").trim();
       const body = plain ? (plain.length > 150 ? `${plain.slice(0, 150)}…` : plain) : "任务已完成";
       pushSystemNotification(tab, body);
@@ -1275,7 +1277,6 @@ function handleControlRequest(rt: SessionRuntime, msg: any): void {
   const requestId = String(msg.request_id || "");
   if (!requestId) return;
   if (rt.permissions.some((p) => p.requestId === requestId)) return;
-  const hadPending = rt.permissions.some((p) => p.state === "pending" || p.state === "submitting");
   const item: PermissionItem = {
     requestId,
     toolName: String(req.tool_name || "Tool"),
@@ -1302,16 +1303,17 @@ function handleControlRequest(rt: SessionRuntime, msg: any): void {
     }
   }
   rt.permissions.push(item);
-  if (!hadPending && shouldSystemNotify()) {
+  if (rt.running && !rt.stopRequested && getBoolSetting("systemNotifications") &&
+      (document.hidden || !document.hasFocus())) {
     const tab = state.sessionTabs.get(rt.tabId);
     if (tab) {
-      const short =
-        item.toolName === "ExitPlanMode"
-          ? "计划已就绪，等待你的确认"
-          : item.toolName === "AskUserQuestion"
-            ? "Claude 需要你的回答"
-            : `${providerLabel(rt.provider)} 请求使用 ${item.toolName}`;
-      pushSystemNotification(tab, short);
+      // Keep question text, commands and file paths off the lock screen.
+      const body = item.toolName === "AskUserQuestion" ? "有问题等待你回答"
+        : item.toolName === "ExitPlanMode" ? "计划已就绪，等待你的确认"
+        : item.toolName === "EnterPlanMode" ? "请求进入计划模式，请确认"
+        : item.toolName === "Bash" || item.toolName === "PowerShell" ? "请求执行命令，等待你的批准"
+        : `请求使用 ${item.toolName}，等待你的批准`;
+      pushSystemNotification(tab, body, requestId);
     }
   }
   emit("session-permissions", { tabId: rt.tabId });
@@ -1596,7 +1598,7 @@ export function applyCliMessage(rt: SessionRuntime, tab: SessionTab, msg: any, f
       break;
     }
     case "control_request":
-      handleControlRequest(rt, msg);
+      if (!fromHistory) handleControlRequest(rt, msg);
       break;
     case "control_cancel_request": {
       const rid = msg.request_id;
@@ -1811,13 +1813,10 @@ export interface SendOptions {
   contextFiles?: string[];
 }
 
-/** Whether to raise a system notification. Applies in the foreground as well as the background. */
-function shouldSystemNotify(): boolean {
-  return getBoolSetting("systemNotifications");
-}
-
-function pushSystemNotification(tab: SessionTab, body: string): void {
-  void api.notifyTaskDone(tab.id, `${providerLabel(peekRuntime(tab.id)?.provider)} · ${tab.title || "会话"}`, body).catch(() => {});
+function pushSystemNotification(tab: SessionTab, body: string, requestId?: string): void {
+  const rt = peekRuntime(tab.id);
+  const title = `${providerLabel(rt?.provider ?? currentProvider(rt, tab))} · ${tab.title || "会话"}`;
+  void api.notifyTaskDone(tab.id, title, body, requestId).catch(err => console.warn("发送系统通知失败", err));
 }
 
 /**
@@ -1931,6 +1930,7 @@ export async function sendPrompt(tab: SessionTab, overrideText?: string, opts: S
     await loadHistory(tab);
   }
   if (rt.historyError || peekRuntime(tab.id) !== rt) { toast("请重新加载历史记录后再发送", "error"); return false; }
+  if (deletingSessions.has(managedSessionId(tab))) { toast("正在删除会话"); return false; }
   const provider = currentProvider(rt);
   if (state.updatingCli === provider) {
     toast(providerLabel(provider) + " 正在更新，请稍后再发送");

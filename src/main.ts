@@ -16,6 +16,7 @@ import { initHud } from "./hud";
 import { WIN_ICONS, fileIcon, ico } from "./icons";
 import { initMarkdownDelegation, markdownCacheStats } from "./markdown";
 import { initPreview } from "./preview";
+import { confirmDiscardEdits } from "./fileEditor";
 import { initGitGraph, openGitGraph } from "./gitgraph";
 import { initSessionsView } from "./sessions";
 import { initSessionBridge, loadHistory } from "./session";
@@ -46,6 +47,7 @@ import {
   toast,
 } from "./state";
 import {
+  activateNotificationTab,
   activateTab,
   closeTab,
   initTabs,
@@ -564,12 +566,21 @@ function wireGlobalEvents(): void {
   });
 
   void api
-    .onNotificationClick((p) => {
-      const tabId = p?.tabId;
-      if (!tabId || !state.sessionTabs.has(tabId)) return;
-      activateTab({ kind: "session", id: tabId });
+    .onNotificationClick(({ tabId, requestId }) => {
+      if (!state.sessionTabs.has(tabId)) return;
+      closePopover();
+      document.querySelector<HTMLButtonElement>(".settings-close")?.click();
+      activateNotificationTab(tabId, requestId);
+      if (requestId) {
+        const card = document.querySelector<HTMLElement>("#approval-dock .perm-card");
+        if (card?.dataset.requestId === requestId) {
+          card.tabIndex = -1;
+          card.focus({ preventScroll: true });
+          card.scrollIntoView({ block: "nearest" });
+        }
+      }
     })
-    .catch(() => {});
+    .catch(err => console.warn("监听系统通知点击失败", err));
 
   window.addEventListener("beforeunload", () => {
     if (state.initialized) void flushSave();
@@ -750,6 +761,7 @@ async function promptCloseAction(): Promise<void> {
       }
       await win.minimize();
     } else if (action === "exit") {
+      if (!(await confirmDiscardEdits())) return;
       try {
         await flushSave();
       } catch {

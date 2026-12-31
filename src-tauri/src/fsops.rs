@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -395,11 +395,11 @@ fn encode_project_path(project: &str) -> String {
 }
 
 fn project_session_dirs(project: &str) -> Vec<PathBuf> {
+    claude_config_dir().map(|dir| project_session_dirs_in(&dir, project)).unwrap_or_default()
+}
+
+fn project_session_dirs_in(config_dir: &Path, project: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let config_dir = match claude_config_dir() {
-        Some(d) => d,
-        None => return out,
-    };
     let projects = config_dir.join("projects");
     let trimmed = project.trim_end_matches(['/', '\\']).to_string();
     let mut variants = vec![trimmed.clone()];
@@ -789,6 +789,128 @@ pub fn list_sessions(app: AppHandle, project_path: String, managed_ids: Option<V
     Value::Array(sessions)
 }
 
+/// Only regular files under the configured CLI home. Reject redirected project
+/// directories (including Windows junctions) and never remove a whole directory.
+pub(crate) fn check_session_file(root: &Path, path: &Path) -> Result<(), String> {
+    let relative = path.strip_prefix(root).map_err(|_| "无效的会话路径")?;
+    let expected = fs::canonicalize(root).map_err(|e| e.to_string())?.join(relative);
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || fs::canonicalize(path).map_err(|e| e.to_string())? != expected {
+        return Err("会话路径被重定向，已取消删除".into());
+    }
+    if meta.permissions().readonly() {
+        return Err("会话记录为只读，已取消删除".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_session(app: AppHandle, project_path: String, session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = crate::history::History::open(&app)?;
+        let claude = claude_config_dir().ok_or("无法定位 Claude Code 配置目录")?;
+        delete_history(&db, &project_path, &session_id, &claude, crate::codex_sessions::home().as_deref())
+    }).await.map_err(|e| e.to_string())?
+}
+
+pub(crate) fn delete_history(
+    db: &crate::history::History,
+    project: &str,
+    id: &str,
+    claude: &Path,
+    codex: Option<&Path>,
+) -> Result<(), String> {
+    if !Path::new(project).is_absolute() || !valid_history_id(id) {
+        return Err("无效的项目或会话 ID".into());
+    }
+    let binding = db.metadata(id, project)?;
+    let mut files = Vec::new();
+    for dir in project_session_dirs_in(claude, project) {
+        let file = dir.join(format!("{id}.jsonl"));
+        if !file.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        if !files.is_empty() {
+            return Err("找到多份同名 Claude Code 会话，请选择更具体的项目".into());
+        }
+        check_session_file(claude, &file)?;
+        // Encoded directory prefixes are also used for subprojects. A sibling
+        // like "work-old" can share the prefix of "work" without being inside it.
+        if let Some(cwd) = summarize_session_file(&file)["cwd"].as_str() {
+            let root = fs::canonicalize(project).unwrap_or_else(|_| PathBuf::from(project));
+            let actual = fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+            if !actual.starts_with(root) {
+                return Err("Claude Code 会话与当前项目不匹配，请在所属项目下删除".into());
+            }
+        }
+        let title = dir.join(id).join("custom-title.json");
+        if title.try_exists().map_err(|e| e.to_string())? {
+            check_session_file(claude, &title)?;
+            files.push(title);
+        }
+        files.push(file);
+    }
+    if let Some((cwd, Some(thread))) = &binding {
+        let home = codex.ok_or("无法定位 Codex 配置目录")?;
+        files.extend(crate::codex_sessions::deletion_files(home, thread, cwd)?);
+    }
+    if binding.is_none() && files.is_empty() {
+        return Err("找不到该项目下的会话记录，请刷新后重试".into());
+    }
+    db.delete(id, project, binding, || {
+        for file in files {
+            fs::remove_file(file).map_err(|e| format!("未能删除全部本地记录，请关闭占用会话的程序后重试：{e}"))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn delete_only_bound_session_transcripts() {
+    let home = env::temp_dir().join(format!("ccs-delete-{}-{}", std::process::id(), crate::history::now()));
+    fs::create_dir(&home).unwrap();
+    let project = canonical_dir_clean(&home).unwrap();
+    let claude = home.join("claude");
+    let codex = home.join("codex");
+    let dir = claude.join("projects").join(encode_project_path(&project));
+    let id = "aaaabbbb";
+    let thread = "019a0000-0000-7000-8000-000000000001";
+    let transcript = dir.join(format!("{id}.jsonl"));
+    let title = dir.join(id).join("custom-title.json");
+    fs::create_dir_all(dir.join(id)).unwrap();
+    fs::write(&transcript, json!({"type":"user","cwd":project}).to_string()).unwrap();
+    fs::write(&title, "{}").unwrap();
+    fs::write(dir.join("ccccdddd.jsonl"), "{}").unwrap();
+    let rollout = json!({"type":"session_meta","payload":{"id":thread,"cwd":project}});
+    for folder in ["sessions/2026/12", "archived_sessions"] {
+        let folder = codex.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("selected.jsonl"), rollout.to_string()).unwrap();
+        fs::write(folder.join("unrelated.jsonl"), "{}").unwrap();
+    }
+    let mut db = crate::history::History::init(Connection::open_in_memory().unwrap()).unwrap();
+    db.begin(id, &project, &project, "test", Some(thread), &[json!({"uuid":"test"})]).unwrap();
+    let delete = |path: &str, sid: &str| delete_history(&db, path, sid, &claude, Some(&codex));
+    assert!(delete(&project, "../aaaabbbb").is_err());
+    assert!(delete(&format!("{project}-wrong"), id).is_err());
+    assert!(db.delete(id, &project, db.metadata(id, &project).unwrap(), || Err("locked".into())).is_err());
+    assert!(transcript.exists());
+    assert_eq!(db.merge(id, None, &project).unwrap()["events"].as_array().unwrap().len(), 1);
+    delete(&project, id).unwrap();
+    assert!(!transcript.exists() && !title.exists());
+    assert!(db.metadata(id, &project).unwrap().is_none());
+    db.append(id, &json!({"uuid":"late"})).unwrap();
+    assert!(db.merge(id, None, &project).unwrap()["events"].as_array().unwrap().is_empty());
+    for folder in ["sessions/2026/12", "archived_sessions"] {
+        assert!(!codex.join(folder).join("selected.jsonl").exists());
+        assert!(codex.join(folder).join("unrelated.jsonl").exists());
+    }
+    assert!(dir.join("ccccdddd.jsonl").exists());
+    delete(&project, "ccccdddd").unwrap();
+    assert!(!dir.join("ccccdddd.jsonl").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
 fn trim_image_block(block: &Value, max_data: usize) -> Option<Value> {
     let src = block.get("source")?;
     let data = src.get("data").and_then(Value::as_str).unwrap_or("");
@@ -1015,13 +1137,12 @@ pub async fn load_session(app: AppHandle, project_path: String, session_id: Stri
     }).await.map_err(|e| e.to_string())?
 }
 
+fn valid_history_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-' || c == b'_')
+}
+
 fn load_history(db: &crate::history::History, project_path: &str, session_id: &str) -> Result<Value, String> {
-    if session_id.is_empty()
-        || session_id.len() > 80
-        || !session_id
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_')
-    {
+    if !valid_history_id(session_id) {
         return Err("无效的会话 ID".to_string());
     }
     if let Some((cwd, _)) = db.metadata(session_id, project_path)? {
@@ -1390,14 +1511,16 @@ pub fn read_file_preview(path: String, max_bytes: Option<usize>) -> Result<Value
             }
         }
     }
-    let mut text = String::from_utf8_lossy(&bytes).to_string();
+    let decoded = String::from_utf8_lossy(&bytes);
+    let lossy = matches!(decoded, std::borrow::Cow::Owned(_));
+    let mut text = decoded.into_owned();
     let (kind, mime) = match family {
         FileFamily::Markdown => ("markdown", "text/markdown"),
         FileFamily::Html => ("html", "text/html"),
         FileFamily::Text => ("code", "text/plain"),
         _ => ("binary", "application/octet-stream"),
     };
-    if ext == "json" && !truncated {
+    if ext == "json" && !truncated && !name.to_ascii_lowercase().starts_with(".env.") {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             if let Ok(pretty) = serde_json::to_string_pretty(&v) {
                 text = pretty;
@@ -1414,6 +1537,7 @@ pub fn read_file_preview(path: String, max_bytes: Option<usize>) -> Result<Value
         "kind": kind,
         "mime": mime,
         "text": text,
+        "lossy": lossy,
         "truncated": truncated,
         "lines": text.lines().count()
     }))
@@ -2309,27 +2433,57 @@ pub fn fs_rename(path: String, new_name: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn write_text_file(path: String, content: String) -> Result<Value, String> {
-    let p = Path::new(&path);
-    let meta = fs::metadata(p).map_err(|e| format!("无法访问文件：{e}"))?;
+pub fn write_text_file(path: String, content: String, original: String) -> Result<Value, String> {
+    // Replace the target of a symlink, leaving the link itself intact.
+    let p = fs::canonicalize(&path).map_err(|e| format!("无法访问文件：{e}"))?;
+    let meta = fs::metadata(&p).map_err(|e| format!("无法访问文件：{e}"))?;
     if !meta.is_file() {
         return Err("目标不是文件".to_string());
+    }
+    if meta.permissions().readonly() {
+        return Err("文件为只读，无法保存".to_string());
     }
     if content.len() > 8 * 1024 * 1024 {
         return Err("文件过大（超过 8 MB），暂不支持在应用内编辑".to_string());
     }
-    let bytes = content.as_bytes();
-    let tmp = p.with_extension(format!(
-        "{}.tmp",
-        p.extension().and_then(|e| e.to_str()).unwrap_or("txt")
-    ));
-    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, p).is_ok() {
-        // ok
-    } else {
-        let _ = fs::remove_file(&tmp);
-        fs::write(p, bytes).map_err(|e| format!("写入文件失败：{e}"))?;
+    // Never truncate an existing sibling or fall back to a partial in-place write.
+    let mut tmp = tempfile::NamedTempFile::new_in(p.parent().ok_or("无效文件路径")?)
+        .map_err(|e| format!("创建临时文件失败：{e}"))?;
+    tmp.write_all(content.as_bytes()).map_err(|e| format!("写入文件失败：{e}"))?;
+    #[cfg(unix)]
+    tmp.as_file().set_permissions(meta.permissions()).map_err(|e| format!("保留权限失败：{e}"))?;
+    let mut current = Vec::new();
+    File::open(&p)
+        .and_then(|f| f.take(original.len() as u64 + 1).read_to_end(&mut current))
+        .map_err(|e| format!("核对原文件失败：{e}"))?;
+    if current != original.as_bytes() {
+        return Err("磁盘内容与预览不一致，请先保留修改并重新读取文件".into());
     }
-    Ok(json!({ "path": path, "size": bytes.len() as u64 }))
+    tmp.persist(&p).map_err(|e| format!("替换文件失败：{e}"))?;
+    Ok(json!({ "path": path, "size": content.len() }))
+}
+
+#[test]
+fn dotenv_edits_preserve_bytes_and_reject_stale_previews() {
+    let dir = tempfile::tempdir().unwrap();
+    let sibling = dir.path().join(".env.txt.tmp");
+    fs::write(&sibling, "unrelated").unwrap();
+    for name in [".env", ".env.local", ".env.production.local", ".env.example"] {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        let original = "\u{feff}# 配置\r\nKEY=\"a=b # c\"\r\nEMPTY=\r\n";
+        fs::write(&path, original).unwrap();
+        let data = read_file_preview(path.clone(), None).unwrap();
+        assert_eq!(data["kind"], "code");
+        assert_eq!(data["text"], original);
+        let changed = original.replace("EMPTY=", "EMPTY=中文");
+        let saved = write_text_file(path.clone(), changed.clone(), original.into()).unwrap();
+        assert_eq!(saved["size"], changed.len());
+        assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
+        assert!(write_text_file(path.clone(), "stale".into(), original.into()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
+    }
+    assert_eq!(fs::read_to_string(sibling).unwrap(), "unrelated");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
 }
 
 /// Opens Windows Explorer at `path`: a folder is opened itself; a file is shown selected in its folder.

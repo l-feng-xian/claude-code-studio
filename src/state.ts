@@ -72,6 +72,7 @@ export const state: AppState = {
 };
 
 export const runtimes = new Map<string, SessionRuntime>();
+export const deletingSessions = new Set<string>();
 
 /* ----------------------------- tiny bus ----------------------------- */
 
@@ -379,12 +380,14 @@ export function scheduleSave(): void {
   }, 350);
 }
 
-export async function flushSave(): Promise<void> {
-  if (!state.initialized) return;
+export async function flushSave(): Promise<boolean> {
+  if (!state.initialized) return false;
   try {
     await api.saveState(buildPersisted());
+    return true;
   } catch (err) {
     console.warn("保存状态失败", err);
+    return false;
   }
 }
 
@@ -403,20 +406,23 @@ export function rememberManagedSession(tab: SessionTab): void {
   }
 }
 
-// Move draft metadata on the first CLI init, or discard it when the draft closes.
-function releaseDraft(id: string, conversationId?: string): void {
+// Move draft metadata on first CLI init, or discard it on draft close / permanent deletion.
+export function releaseSession(id: string, conversationId?: string): void {
   const manager = state.sessionManager;
   function replace(ids: string[]): void {
-    const index = ids.indexOf(id);
-    if (index < 0) return;
-    if (conversationId && !ids.includes(conversationId)) ids[index] = conversationId;
-    else ids.splice(index, 1);
+    for (let index = ids.length - 1; index >= 0; index--) {
+      if (ids[index] !== id) continue;
+      if (conversationId && !ids.includes(conversationId)) ids[index] = conversationId;
+      else ids.splice(index, 1);
+    }
   }
   if (manager.managedSessionIds) replace(manager.managedSessionIds);
   replace(manager.archivedIds);
-  const path = manager.sessionProjects[id];
-  if (path) {
-    for (const group of manager.groupsByScope[smScopeKey(path)] || []) replace(group.sessionIds);
+  replace(manager.unreadIds);
+  replace(manager.vscodeOpenIds);
+  delete manager.vscodeTitles[id];
+  for (const groups of Object.values(manager.groupsByScope)) {
+    for (const group of groups) replace(group.sessionIds);
   }
   if (conversationId && manager.titles[id]) manager.titles[conversationId] = manager.titles[id];
   if (conversationId && manager.sessionProviders[id]) manager.sessionProviders[conversationId] = manager.sessionProviders[id];
@@ -426,14 +432,14 @@ function releaseDraft(id: string, conversationId?: string): void {
 }
 
 export function bindConversation(tab: SessionTab, conversationId: string): void {
-  if (!tab.conversationId) releaseDraft(tab.id, conversationId);
+  if (!tab.conversationId) releaseSession(tab.id, conversationId);
   tab.conversationId = conversationId;
   rememberManagedSession(tab);
 }
 
 export function removeSessionTab(id: string): void {
   const tab = state.sessionTabs.get(id);
-  if (tab && !tab.conversationId) releaseDraft(id);
+  if (tab && !tab.conversationId) releaseSession(id);
   state.sessionTabs.delete(id);
 }
 

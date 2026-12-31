@@ -147,6 +147,36 @@ impl History {
         }
     }
 
+    /// Validate the binding again after file discovery. If native removal fails,
+    /// dropping the transaction keeps the Studio copy and thread mapping available.
+    pub fn delete(
+        &self,
+        id: &str,
+        project: &str,
+        expected: Option<(String, Option<String>)>,
+        remove_files: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        if self.metadata(id, project)? != expected {
+            return Err("会话关联已变化，请刷新后重试".into());
+        }
+        if let Some((_, Some(thread))) = expected {
+            let shared: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE thread=?1 AND id<>?2)",
+                params![thread, id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if shared {
+                return Err("其他会话仍在使用此 Codex 线程，无法删除".into());
+            }
+        }
+        tx.execute("DELETE FROM events WHERE conversation=?1", [id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM conversations WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        remove_files()?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn begin(
         &mut self,
         id: &str,
@@ -220,7 +250,7 @@ impl History {
     pub fn append(&self, id: &str, event: &Value) -> Result<()> {
         self.0
             .execute(
-                "INSERT INTO events(conversation,data) VALUES (?1,?2)",
+                "INSERT INTO events(conversation,data) SELECT id,?2 FROM conversations WHERE id=?1",
                 params![id, event.to_string()],
             )
             .map_err(|e| e.to_string())?;

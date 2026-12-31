@@ -117,6 +117,8 @@ export const api = {
   searchFiles: (root: string, query: string, limit = 40) => invoke<string[]>("search_files", { root, query, limit }),
   listSessions: (projectPath: string, managedIds?: string[] | null) =>
     invoke<HistorySession[]>("list_sessions", { projectPath, managedIds: managedIds ?? null }),
+  deleteSession: (projectPath: string, sessionId: string) =>
+    invoke<void>("delete_session", { projectPath, sessionId }),
   importVscodeSessions: () => invoke<VscodeImportResult>("import_vscode_sessions"),
   scanLocalSessions: () => invoke<ScanSessionsResult>("scan_local_sessions"),
   importCodexSessions: (selected: Record<string, string>) => invoke<void>("import_codex_sessions", { selected }),
@@ -127,8 +129,8 @@ export const api = {
     invoke<FilePreviewData>("read_file_preview", { path, maxBytes: maxBytes ?? null }),
   /** Raw bytes of an image / PDF / audio / video file (binary IPC, no base64). */
   readMediaBytes: (path: string) => invoke<ArrayBuffer>("read_media_bytes", { path }),
-  writeTextFile: (path: string, content: string) =>
-    invoke<{ path: string; size: number }>("write_text_file", { path, content }),
+  writeTextFile: (path: string, content: string, original: string) =>
+    invoke<{ path: string; size: number }>("write_text_file", { path, content, original }),
   fsDelete: (path: string) => invoke<void>("fs_delete", { path }),
   fsPaste: (source: string, destDir: string, cut: boolean) => invoke<string>("fs_paste", { source, destDir, cut }),
   fsRename: (path: string, newName: string) => invoke<string>("fs_rename", { path, newName }),
@@ -169,10 +171,10 @@ export const api = {
       allowPartial,
     }),
 
-  notifyTaskDone: (tabId: string, title: string, body: string) =>
-    invoke<void>("notify_task_done", { tabId, title, body }),
-  onNotificationClick: (handler: (p: { tabId?: string }) => void): Promise<UnlistenFn> =>
-    listen<{ tabId?: string }>("cc://notification-click", (e) => handler(e.payload ?? {})),
+  notifyTaskDone: (tabId: string, title: string, body: string, requestId?: string) =>
+    invoke<void>("notify_task_done", { tabId, title, body, requestId }),
+  onNotificationClick: (handler: (p: { tabId: string; requestId?: string }) => void): Promise<UnlistenFn> =>
+    listen<{ tabId: string; requestId?: string }>("cc://notification-click", e => handler(e.payload)),
 
   gitListRepos: (paths: string[]) => invoke<GitRepoEntry[]>("git_list_repos", { paths }),
   gitGraphLoad: (

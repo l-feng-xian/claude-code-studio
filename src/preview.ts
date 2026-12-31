@@ -1,10 +1,11 @@
 import { api } from "./backend";
+import { confirmDiscardEdits, editorLabel, fileEdits, serializeEdit, startEdit, type FileEdit } from "./fileEditor";
 import { fileIcon, ico } from "./icons";
 import { highlightCode, renderMarkdown, resolveLang, splitFrontMatter } from "./markdown";
 import { activeFileTab, dirname, emit, on, projectById, relativePath, state, toast } from "./state";
 import { closeTab } from "./tabs";
 import type { FilePreviewData, FileTab, GitFileDiff } from "./types";
-import { confirmDialog, copyText } from "./ui";
+import { copyText } from "./ui";
 import { formatBytes, formatClock } from "./util";
 
 const cache = new Map<string, FilePreviewData>();
@@ -13,12 +14,6 @@ const blobUrls = new Map<string, string>();
 const htmlUrls = new Map<string, string>();
 const htmlMode = new Map<string, "source" | "preview">();
 const zoomState = new Map<string, number>();
-interface MdEditState {
-  draft: string;
-  original: string;
-  saving: boolean;
-}
-const mdEditStates = new Map<string, MdEditState>();
 let viewEl: HTMLElement;
 let inited = false;
 let renderToken = 0;
@@ -88,12 +83,12 @@ function evictPreviewEntry(id: string): void {
 function prunePreviewMemory(keepId: string): void {
   let total = 0;
   for (const d of cache.values()) total += previewEntryChars(d);
-  while (cache.size > 1 && (cache.size > MAX_PREVIEW_CACHE || total > MAX_PREVIEW_CACHE_CHARS)) {
-    const first = cache.keys().next().value as string | undefined;
-    if (!first || first === keepId) break;
-    const d = cache.get(first);
-    if (d) total -= previewEntryChars(d);
-    evictPreviewEntry(first);
+  for (const [id, data] of cache) {
+    if (cache.size <= MAX_PREVIEW_CACHE && total <= MAX_PREVIEW_CACHE_CHARS) break;
+    // An open editor needs its original bytes for conflict detection on save.
+    if (id === keepId || fileEdits.has(id)) continue;
+    total -= previewEntryChars(data);
+    evictPreviewEntry(id);
   }
 }
 
@@ -132,8 +127,8 @@ function pruneCache(): void {
   for (const id of [...zoomState.keys()]) {
     if (!state.fileTabs.has(id)) zoomState.delete(id);
   }
-  for (const id of [...mdEditStates.keys()]) {
-    if (!state.fileTabs.has(id)) mdEditStates.delete(id);
+  for (const id of fileEdits.keys()) {
+    if (!state.fileTabs.has(id)) fileEdits.delete(id);
   }
   for (const id of [...diffCache.keys()]) {
     if (!state.fileTabs.has(id)) diffCache.delete(id);
@@ -147,6 +142,11 @@ export async function showFile(tab: FileTab, force = false): Promise<void> {
   if (tab.diff) {
     await showDiffFile(tab, force);
     return;
+  }
+  if (force && fileEdits.has(tab.id)) {
+    if (!(await confirmDiscardEdits([tab.id])) || activeFileTab()?.id !== tab.id) return;
+    fileEdits.delete(tab.id);
+    cache.delete(tab.id);
   }
   const token = ++renderToken;
   if (!force && cache.has(tab.id)) {
@@ -249,7 +249,9 @@ function renderHeader(tab: FileTab, data: FilePreviewData): { header: HTMLElemen
     meta.appendChild(s);
     return s;
   };
-  if (data.ext) chip(data.ext.toUpperCase(), "ext");
+  const label = editorLabel(data);
+  if (label === ".env") chip("ENV", "ext");
+  else if (data.ext) chip(data.ext.toUpperCase(), "ext");
   chip(formatBytes(data.size));
   if (typeof data.lines === "number" && data.kind !== "image") chip(`${data.lines} 行`);
   if (data.kind === "image" || data.kind === "video") {
@@ -276,17 +278,17 @@ function renderHeader(tab: FileTab, data: FilePreviewData): { header: HTMLElemen
     return b;
   };
 
-  if (data.kind === "markdown" && !mdEditStates.has(tab.id)) {
+  if (label && !fileEdits.has(tab.id)) {
     const edit = document.createElement("button");
     edit.className = "btn btn-ghost ph-toggle";
     edit.innerHTML = `${ico("edit")}<span>编辑</span>`;
-    edit.title = data.truncated ? "文件过大（仅加载了开头部分），暂不支持在应用内编辑" : "编辑 Markdown 文件";
+    edit.title = data.truncated ? "文件过大（仅加载了开头部分），暂不支持在应用内编辑" : `编辑 ${label} 文件`;
     edit.addEventListener("click", () => {
       if (data.truncated) {
         toast("文件过大（仅加载了开头部分），暂不支持在应用内编辑", "info", 2800);
         return;
       }
-      mdEditStates.set(tab.id, { draft: data.text || "", original: data.text || "", saving: false });
+      fileEdits.set(tab.id, startEdit(data.text ?? ""));
       renderPreview(tab);
     });
     actions.appendChild(edit);
@@ -326,6 +328,11 @@ function renderPreview(tab: FileTab): void {
   body.className = "preview-body";
   viewEl.append(header, body);
 
+  const edit = fileEdits.get(tab.id);
+  if (edit) {
+    renderTextEditor(tab, data, body, edit);
+    return;
+  }
   switch (data.kind) {
     case "markdown":
       renderMarkdownView(tab, data, body);
@@ -355,10 +362,6 @@ function renderPreview(tab: FileTab): void {
 }
 
 function renderMarkdownView(tab: FileTab, data: FilePreviewData, body: HTMLElement): void {
-  if (mdEditStates.has(tab.id)) {
-    renderMarkdownEditor(tab, data, body);
-    return;
-  }
   const scroll = document.createElement("div");
   scroll.className = "preview-scroll";
   const article = document.createElement("article");
@@ -387,16 +390,15 @@ function renderMarkdownView(tab: FileTab, data: FilePreviewData, body: HTMLEleme
   body.appendChild(scroll);
 }
 
-function renderMarkdownEditor(tab: FileTab, data: FilePreviewData, body: HTMLElement): void {
-  const st = mdEditStates.get(tab.id);
-  if (!st) return;
+function renderTextEditor(tab: FileTab, data: FilePreviewData, body: HTMLElement, st: FileEdit): void {
+  const label = editorLabel(data);
   const wrap = document.createElement("div");
   wrap.className = "md-editor";
   const bar = document.createElement("div");
   bar.className = "md-editor-bar";
   const info = document.createElement("div");
   info.className = "md-editor-info";
-  info.innerHTML = `${ico("edit")}<span>正在编辑 Markdown</span>`;
+  info.innerHTML = `${ico("edit")}<span>正在编辑 ${label}</span>`;
   const stateEl = document.createElement("span");
   stateEl.className = "md-editor-state";
   const saveBtn = document.createElement("button");
@@ -413,49 +415,38 @@ function renderMarkdownEditor(tab: FileTab, data: FilePreviewData, body: HTMLEle
     saveBtn.disabled = st.saving || !dirty;
     saveBtn.textContent = st.saving ? "保存中…" : "保存";
     cancelBtn.disabled = st.saving;
+    ta.readOnly = st.saving;
   };
   const ta = document.createElement("textarea");
   ta.className = "md-editor-area";
   ta.spellcheck = false;
   ta.value = st.draft;
-  ta.setAttribute("aria-label", "Markdown 编辑器");
+  ta.autocomplete = "off";
+  ta.setAttribute("aria-label", `${label} 编辑器`);
   const save = async () => {
-    const cur = mdEditStates.get(tab.id);
-    if (!cur || cur.saving) return;
-    if (cur.draft === cur.original) return;
-    cur.saving = true;
+    if (fileEdits.get(tab.id) !== st || st.saving || st.draft === st.original) return;
+    st.saving = true;
     refreshButtons();
     try {
-      await api.writeTextFile(tab.path, cur.draft);
-      const latest = mdEditStates.get(tab.id);
-      if (latest === cur) {
-        data.text = cur.draft;
-        data.size = new TextEncoder().encode(cur.draft).length;
-        data.lines = cur.draft.split("\n").length;
-        data.truncated = false;
-        mdEditStates.delete(tab.id);
-        toast(`已保存 ${tab.name}`, "success", 1800);
-        renderPreview(tab);
-      }
+      const original = data.text ?? "";
+      const content = serializeEdit(original, st.draft);
+      const result = await api.writeTextFile(tab.path, content, original);
+      data.text = content;
+      data.size = result.size;
+      data.lines = st.draft.split("\n").length - Number(st.draft.endsWith("\n") || !st.draft);
+      fileEdits.delete(tab.id);
+      toast(`已保存 ${tab.name}`, "success", 1800);
+      renderPreview(tab);
     } catch (err) {
-      cur.saving = false;
-      refreshButtons();
+      st.saving = false;
+      if (ta.isConnected) refreshButtons();
+      else renderPreview(tab);
       toast(`保存失败：${err instanceof Error ? err.message : String(err)}`, "error", 5200);
     }
   };
   const cancel = async () => {
-    const cur = mdEditStates.get(tab.id);
-    if (!cur) return;
-    if (cur.draft !== cur.original) {
-      const ok = await confirmDialog({
-        title: "放弃修改？",
-        message: "当前 Markdown 文件有未保存的修改，确定要放弃吗？",
-        confirmText: "放弃修改",
-        danger: true,
-      });
-      if (!ok) return;
-    }
-    mdEditStates.delete(tab.id);
+    if (!(await confirmDiscardEdits([tab.id]))) return;
+    fileEdits.delete(tab.id);
     renderPreview(tab);
   };
   saveBtn.addEventListener("click", () => void save());
@@ -469,7 +460,7 @@ function renderMarkdownEditor(tab: FileTab, data: FilePreviewData, body: HTMLEle
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
       void save();
-    } else if (ev.key === "Tab") {
+    } else if (ev.key === "Tab" && !st.saving) {
       ev.preventDefault();
       const start = ta.selectionStart ?? 0;
       const end = ta.selectionEnd ?? start;
@@ -493,7 +484,7 @@ function languageForFile(data: FilePreviewData): string | undefined {
   const name = data.name.toLowerCase();
   if (name === "dockerfile") return "dockerfile";
   if (name === "makefile" || name === "cmakelists.txt") return "bash";
-  if (name.startsWith(".env")) return "ini";
+  if (editorLabel(data) === ".env") return "ini";
   if (name === ".gitignore" || name === ".dockerignore") return "bash";
   if (name === "cargo.lock") return "ini";
   if (data.ext === "vue" || data.ext === "svelte" || data.ext === "astro") return data.ext;

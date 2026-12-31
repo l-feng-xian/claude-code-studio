@@ -1022,11 +1022,7 @@ pub fn session_respond_permission(
         .cloned()
         .ok_or_else(|| "CLI 进程已结束，无法提交授权结果".to_string())?;
     if let Some(bridge) = &handle.codex {
-        return bridge.lock().unwrap().approve(
-            handle.as_ref(),
-            &request_id,
-            response["behavior"] == "allow",
-        );
+        return bridge.lock().unwrap().respond(handle.as_ref(), &request_id, &response);
     }
     handle.write_json(&json!({
         "type": "control_response",

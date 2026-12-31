@@ -3,12 +3,16 @@ import { ico } from "./icons";
 import {
   activeSessionTab,
   basename,
+  deletingSessions,
   emit,
+  flushSave,
+  isRuntimeBusy,
   managedSessionId,
   normalizePath,
   on,
   peekRuntime,
   projectById,
+  releaseSession,
   rememberManagedSession,
   samePath,
   scheduleSave,
@@ -16,7 +20,7 @@ import {
   state,
   toast,
 } from "./state";
-import { activateTab, newSession, openSessionFromHistory } from "./tabs";
+import { activateTab, closeTab, newSession, openSessionFromHistory } from "./tabs";
 import type {
   HistorySession,
   Project,
@@ -572,6 +576,64 @@ function archiveSession(id: string): void {
   if (!manager.archivedIds.includes(id)) manager.archivedIds.push(id);
   scheduleSave();
   render();
+}
+
+export async function deleteManagedSession(item: ManagedSession, project: string): Promise<void> {
+  const { id, title } = item;
+  if (deletingSessions.has(id)) return;
+  const matchingTabs = () => [...state.sessionTabs.values()].filter(tab => managedSessionId(tab) === id);
+  const busy = () => matchingTabs().some(tab => {
+    const rt = peekRuntime(tab.id);
+    return rt && isRuntimeBusy(rt);
+  });
+  const blocked = "请先结束会话中的任务和审批，再删除会话";
+  if (busy()) return toast(blocked);
+  const draft = matchingTabs().find(tab => !tab.conversationId);
+  const detail = draft
+    ? "将关闭标签页并清除未发送的草稿。"
+    : "将关闭相关标签页，并删除 Studio 历史和关联的 Claude Code、Codex 本地会话记录。其他客户端也将无法通过这些记录恢复会话。";
+  const confirmed = await confirmDialog({
+    title: "永久删除会话？",
+    message: `「${title}」\n${project}${draft ? "" : "\nID  " + id}\n\n${detail}\n不会删除项目文件。此操作无法撤销。`,
+    confirmText: "永久删除",
+    danger: true,
+  });
+  if (!confirmed || deletingSessions.has(id)) return;
+  if (busy()) return toast(blocked);
+  if (draft && (draft.conversationId || state.sessionTabs.get(draft.id) !== draft)) {
+    return toast("会话已变化，请重新选择");
+  }
+  deletingSessions.add(id);
+  try {
+    const tabs = matchingTabs();
+    for (const tab of tabs) {
+      const rt = peekRuntime(tab.id);
+      if (rt?.processAlive) {
+        rt.sleeping = true;
+        await api.sessionStop(tab.id);
+        rt.processAlive = rt.sendReady = false;
+      }
+    }
+    if (!draft) await api.deleteSession(project, id);
+    // Invalidate any in-flight list response, including legacy unfiltered lists.
+    ++loadToken;
+    loading = false;
+    if (loadedScope) loadedScope.sessions = loadedScope.sessions.filter(s => s.id !== id);
+    if (!draft) releaseSession(id);
+    for (const tab of tabs) await closeTab({ kind: "session", id: tab.id });
+    render();
+    const saved = await flushSave();
+    emit("sessions-refresh");
+    if (saved) toast("会话已永久删除", "success");
+    else {
+      scheduleSave();
+      toast("会话已移除，标签页和分组状态保存失败，正在重试", "error");
+    }
+  } catch (err) {
+    toast("删除会话失败：" + (err instanceof Error ? err.message : String(err)), "error", 5000);
+  } finally {
+    deletingSessions.delete(id);
+  }
 }
 
 function unarchiveSession(id: string): void {
@@ -1334,6 +1396,12 @@ function renderRow(vm: SessionsViewModel, item: ManagedSession): HTMLElement {
     });
     actions.append(renameBtn, archive);
   }
+  const remove = iconButton("trash", "删除会话", "sm-row-btn sm-delete");
+  remove.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    void deleteManagedSession(item, vm.scopePath);
+  });
+  actions.append(remove);
   row.appendChild(actions);
 
   row.addEventListener("click", (ev) => {
@@ -1589,6 +1657,9 @@ function openRowMenu(x: number, y: number, item: ManagedSession, vm: SessionsVie
   } else {
     menu.appendChild(menuButton("归档", { icon: "archive", onClick: () => archiveSession(item.id) }));
   }
+  menu.appendChild(menuButton("删除会话", {
+    icon: "trash", danger: true, onClick: () => void deleteManagedSession(item, vm.scopePath),
+  }));
   if (!item.archived || item.id !== item.tabId) menu.appendChild(el("div", "menu-sep"));
   if (!item.archived) {
     if (vm.groups.length) {

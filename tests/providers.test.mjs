@@ -4,6 +4,122 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 
+test("background prompts notify once per request and clicks reveal the exact tab and queued card", async t => {
+  const vite = await createServer({
+    configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  let enabled = true, focused = true;
+  globalThis.localStorage = { getItem: k => k.endsWith(".systemNotifications") ? (enabled ? "1" : "0") : null };
+  globalThis.document = { hidden: false, hasFocus: () => focused };
+  globalThis.window = { setTimeout: () => 1, clearTimeout() {} };
+  const load = name => vite.ssrLoadModule("/src/" + name + ".ts");
+  const { state, getRuntime } = await load("state");
+  const { api } = await load("backend");
+  const { applyCliMessage } = await load("session");
+  const { activateNotificationTab } = await load("tabs");
+  const notifications = [];
+  api.notifyTaskDone = async (...args) => notifications.push(args);
+  for (const id of ["claude", "codex"]) {
+    state.sessionTabs.set(id, { id, projectId: id, title: "Review" });
+    Object.assign(getRuntime(id), { running: true, historyLoaded: true, provider: id });
+  }
+  state.active = { kind: "file", id: "readme" };
+  const request = (id, rid, tool, history = false) => applyCliMessage(getRuntime(id), state.sessionTabs.get(id), {
+    type: "control_request", request_id: rid,
+    request: { subtype: "can_use_tool", tool_name: tool, input: { command: "private", questions: [{ question: "private" }] } },
+  }, history);
+  request("claude", "first", "AskUserQuestion");
+  focused = false;
+  request("claude", "second", "ExitPlanMode");
+  request("claude", "second", "ExitPlanMode");
+  request("codex", "first", "Bash");
+  focused = true;
+  document.hidden = true;
+  request("codex", "second", "AskUserQuestion");
+  request("codex", "replayed", "Bash", true);
+  enabled = false;
+  request("claude", "off", "Bash");
+  assert.deepEqual(notifications.map(([tab, , , req]) => [tab, req]), [
+    ["claude", "second"], ["codex", "first"], ["codex", "second"],
+  ]);
+  assert.match(notifications[0][1], /Claude Code/);
+  assert.match(notifications[0][2], /计划/);
+  assert.match(notifications[2][1], /Codex/);
+  assert.match(notifications[2][2], /回答/);
+  assert.doesNotMatch(JSON.stringify(notifications), /private/);
+  assert.equal(state.active.kind, "file");
+  for (const [tab, , , req] of notifications.reverse()) {
+    activateNotificationTab(tab, req);
+    assert.deepEqual(state.active, { kind: "session", id: tab });
+    assert.equal(state.activeProjectId, tab);
+    assert.equal(getRuntime(tab).permissions[0].requestId, req);
+    assert.ok(getRuntime(tab).permissions.every(p => p.state === "pending"));
+  }
+  activateNotificationTab("closed", "first");
+  assert.equal(state.active.id, "claude");
+  assert.equal(getRuntime("codex").permissions.length, 2);
+});
+
+test("tab SVGs respect saved choices, live ownership and permission status without waking cold tabs", async t => {
+  const vite = await createServer({
+    configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const prefs = new Map();
+  globalThis.localStorage = { getItem: k => prefs.get(k), setItem: (k, v) => prefs.set(k, v) };
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout: () => 1, clearTimeout() {} });
+  const strip = Object.assign(new EventTarget(), {
+    children: [], append(el) { this.children.push(el); }, querySelector() { return null; },
+  });
+  class Element extends EventTarget {
+    dataset = {};
+    classList = { contains: name => this.className.split(" ").includes(name) };
+    setAttribute() {}
+    append(...els) { this.children = els; }
+    replaceWith(el) { strip.children[strip.children.indexOf(this)] = el; }
+  }
+  globalThis.document = { getElementById: id => id === "tabs" ? strip : null, createElement: () => new Element() };
+  const load = name => vite.ssrLoadModule("/src/" + name + ".ts");
+  const { state, getRuntime, peekRuntime, emit } = await load("state");
+  const { setProvider } = await load("settings");
+  const { changeProvider } = await load("handoff");
+  const { initTabs } = await load("tabs");
+  const tab = { id: "a", title: "A" };
+  state.sessionTabs.set(tab.id, tab);
+  state.sessionTabs.set("b", { id: "b", title: "B", conversationId: "thread" });
+  state.sessionManager.sessionProviders.thread = "codex";
+  state.tabOrder = [{ kind: "session", id: "a" }, { kind: "session", id: "b" }];
+  initTabs();
+  const tabs = strip.children;
+  assert.deepEqual(tabs.map(t => t.dataset.provider), ["claude", "codex"]);
+  assert.match(tabs[1].children[0].innerHTML, /codex-cursor/);
+  changeProvider(tab, "codex");
+  assert.equal(tabs[0].dataset.provider, "codex");
+  changeProvider(tab, undefined);
+  const rt = getRuntime("a");
+  Object.assign(rt, { running: true, provider: "claude" });
+  setProvider("codex");
+  emit("session-running");
+  const running = tabs[0];
+  assert.equal(running.dataset.provider, "claude");
+  assert.equal(running.dataset.status, "running");
+  assert.doesNotMatch(running.children[0].innerHTML, /codex-cursor/);
+  state.active = state.tabOrder[0];
+  emit("tabs");
+  assert.equal(tabs[0], running);
+  rt.permissions.push({ state: "pending" });
+  emit("session-permissions");
+  assert.equal(tabs[0].dataset.status, "waiting");
+  Object.assign(rt, { permissions: [], running: false });
+  emit("session-running");
+  assert.equal(tabs[0].dataset.status, "idle");
+  assert.equal(tabs[0].dataset.provider, "codex");
+  assert.equal(peekRuntime("b"), undefined);
+});
+
 test("per-session assistant survives draft binding and reopen without changing sibling tabs", async t => {
   const vite = await createServer({
     configFile: false, server: { middlewareMode: true, hmr: false, watch: null },

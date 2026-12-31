@@ -1,7 +1,9 @@
 import { api } from "./backend";
 import { ico, fileIcon } from "./icons";
-import { getInitialPermissionMode } from "./settings";
+import { getInitialPermissionMode, providerLabel } from "./settings";
+import { currentProvider } from "./handoff";
 import { initTabReorder } from "./tabReorder";
+import { confirmDiscardEdits, fileEdits } from "./fileEditor";
 import { confirmDialog } from "./ui";
 import { disposeSession, historyLoadedFor, loadHistory } from "./session";
 import {
@@ -9,6 +11,7 @@ import {
   activeSessionTab,
   activeFileTab,
   basename,
+  deletingSessions,
   emit,
   evictInactiveRuntimes,
   getRuntime,
@@ -77,14 +80,7 @@ function tabTitle(ref: TabRef): string {
   return state.fileTabs.get(ref.id)?.name || "文件";
 }
 
-function sessionIconClass(ref: TabRef): string {
-  const rt = peekRuntime(ref.id);
-  let cls = "tab-spark";
-  if (rt?.permissions.some((p) => p.state === "pending")) cls += " waiting";
-  else if (rt?.running) cls += " running";
-  else if (rt?.error) cls += " errored";
-  return cls;
-}
+const statusHint = { idle: "", waiting: " · 等待审批", running: " · 运行中", errored: " · 出错" };
 
 export function renderTabs(): void {
   if (!tabsEl) return;
@@ -93,14 +89,29 @@ export function renderTabs(): void {
   for (const ref of state.tabOrder) {
     if (!tabExists(ref)) continue;
     const active = state.active?.kind === ref.kind && state.active?.id === ref.id;
-    const running = ref.kind === "session" && !!peekRuntime(ref.id)?.running;
+    // Restored and evicted tabs keep their assistant selection without a live runtime.
+    const session = ref.kind === "session" ? state.sessionTabs.get(ref.id) : undefined;
+    const rt = session && peekRuntime(ref.id);
+    const provider = session && currentProvider(rt, session);
+    const running = !!rt?.running;
+    const waiting = rt?.permissions.some(p => p.state === "pending" || p.state === "submitting");
+    const status = waiting ? "waiting" : running ? "running" : rt?.error ? "errored" : "idle";
     const label = tabTitle(ref);
-    const status = ref.kind === "session" ? sessionIconClass(ref) : "";
     const current = tabsEl.children[index++] as HTMLElement | undefined;
     const sameTab = current?.dataset.kind === ref.kind && current.dataset.id === ref.id;
     const cls = `tab${active ? " active" : ""}${running ? " running" : ""}`;
-    if (sameTab && current.className === cls && current.dataset.status === status &&
-        current.children[1]?.textContent === label) continue;
+    const titleText = provider ? `${label}（${providerLabel(provider)}${statusHint[status]}）` : label;
+    if (sameTab && current.dataset.provider === provider && current.dataset.status === status &&
+        current.classList.contains("running") === running) {
+      if (current.className === cls && current.children[1].textContent === label) continue;
+      // Keep the SVG animation in phase when switching tabs or receiving a title.
+      current.className = cls;
+      current.setAttribute("aria-selected", String(active));
+      current.title = titleText;
+      current.children[1].textContent = label;
+      if (active) reveal = true;
+      continue;
+    }
     if (active || !sameTab) reveal = true;
 
     const el = document.createElement("div");
@@ -108,14 +119,21 @@ export function renderTabs(): void {
     el.dataset.kind = ref.kind;
     el.dataset.id = ref.id;
     el.dataset.status = status;
+    if (provider) el.dataset.provider = provider;
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", String(active));
-    el.title = running ? label + "（会话运行中）" : label;
+    el.title = titleText;
 
     const icon = document.createElement("span");
-    icon.className = "tab-icon";
-    icon.innerHTML = ref.kind === "git" ? ico("branch", "tab-git-ico") :
-      ref.kind === "file" ? fileIcon(state.fileTabs.get(ref.id)?.path || "", 15) : ico("spark", status);
+    icon.className = provider ? "tab-icon assistant-icon" : "tab-icon";
+    if (provider) {
+      icon.innerHTML = ico(provider);
+      icon.setAttribute("role", "img");
+      icon.setAttribute("aria-label", providerLabel(provider) + statusHint[status]);
+    } else {
+      icon.innerHTML = ref.kind === "git" ? ico("branch", "tab-git-ico") :
+        fileIcon(state.fileTabs.get(ref.id)?.path || "", 15);
+    }
 
     const title = document.createElement("span");
     title.className = "tab-title";
@@ -154,6 +172,18 @@ function scrollActiveIntoView(): void {
   if (!tabsEl) return;
   const el = tabsEl.querySelector(".tab.active") as HTMLElement | null;
   if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+/** A notification may target a queued request, or an active tab scrolled off screen. */
+export function activateNotificationTab(tabId: string, requestId?: string): void {
+  if (!state.sessionTabs.has(tabId)) return;
+  const queue = peekRuntime(tabId)?.permissions;
+  if (queue && requestId) {
+    const index = queue.findIndex(p => p.requestId === requestId && p.state === "pending");
+    if (index > 0) queue.unshift(...queue.splice(index, 1));
+  }
+  activateTab({ kind: "session", id: tabId });
+  scrollActiveIntoView();
 }
 
 export function activateTab(ref: TabRef): void {
@@ -196,6 +226,7 @@ export function newSession(
   projectId?: string,
   opts: { title?: string; conversationId?: string; cwd?: string | null } = {},
 ): SessionTab | null {
+  if (opts.conversationId && deletingSessions.has(opts.conversationId)) return null;
   const pid = projectId || state.activeProjectId || state.projects[0]?.id;
   if (!pid) return null;
   const project = projectById(pid);
@@ -331,7 +362,7 @@ export function openFileTab(path: string, opts: OpenFileOptions = {}): FileTab |
   // If the caller asks for a new tab (e.g. a link inside a preview), skip dedupe.
   if (!opts.newTab) {
     for (const tab of state.fileTabs.values()) {
-      if (samePath(tab.path, path)) {
+      if (!tab.diff && samePath(tab.path, path)) {
         if (opts.line) tab.line = opts.line;
         if (opts.projectId && !tab.projectId) tab.projectId = opts.projectId;
         activateTab({ kind: "file", id: tab.id });
@@ -405,6 +436,7 @@ function neighborRef(ref: TabRef): TabRef | null {
 }
 
 export async function closeTab(ref: TabRef): Promise<void> {
+  if (ref.kind === "file" && fileEdits.has(ref.id) && !(await confirmDiscardEdits([ref.id]))) return;
   // A running session must not be closed by a stray click / middle click: tell the user why.
   if (ref.kind === "session" && peekRuntime(ref.id)?.running) {
     toast("会话运行中，无法关闭", "info", 2200);

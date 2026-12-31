@@ -641,6 +641,10 @@ body[data-theme="light"] .sm-row.current .sm-age {
 body[data-theme="light"] .sm-row.current .sm-row-btn {
   color: #274d70;
 }
+.sm-row .sm-row-btn.sm-delete:is(:hover, :focus-visible) {
+  color: #fff;
+  background: #bc3442;
+}
 .sm-rename-input {
   flex: 1 1 auto;
   min-width: 0;

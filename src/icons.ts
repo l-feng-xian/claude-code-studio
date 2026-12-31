@@ -1,5 +1,10 @@
 // Lightweight inline SVG icon set. No icon font, no external requests.
 const P: Record<string, string> = {
+  claude: `<path fill="currentColor" d="M10.3 9.5 8 2.2Q7.7 1.3 8.6 1l.6-.2q.8-.2 1 .7l1.6 7.8L13 1.9q.2-.9 1.1-.7l.8.2q.7.2.4 1.1l-2 7.3 5.3-6.1q.6-.7 1.2-.1l.6.6q.5.6-.1 1.2L14.4 11l7.4-2.7q.9-.3 1.1.5l.2.7q.2.8-.7 1l-7.8 1.7 7.2 1.3q1 .2.7 1.1l-.2.7q-.2.7-1 .5l-7.2-2.3 6.1 5q.7.6.1 1.3l-.6.6q-.6.6-1.2-.1l-5.6-5.9 2.7 7q.4.9-.5 1.2l-.9.3q-.7.2-.9-.6l-1.8-7.7-1.2 7.5q-.1.9-1 .7l-.9-.2q-.7-.2-.4-1.1l2.1-7.4-5.3 6.1q-.6.7-1.3.1l-.6-.6q-.5-.6.2-1.2l6-5.5-7.4 2.6q-.8.3-1-.5l-.2-.8q-.2-.8.7-1l7.7-1.7-7.2-1.4q-.9-.2-.6-1l.2-.8q.2-.7 1-.5l7.3 2.4L3.5 5q-.7-.6-.1-1.2l.6-.6q.6-.6 1.2.1Z"/>`,
+  codex: `<path fill="currentColor" d="M6.2 21C2.7 21 .6 18.4.6 15c0-2.4 1-4.3 2.9-5.6C4.2 5.7 7.2 3 11.2 3c3.2 0 5.5 1.4 7 4.1 3 .7 5.2 3.4 5.2 6.8 0 4.2-2.6 7.1-6.6 7.1Z"/>
+    <g class="codex-prompt" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m6.5 9.5 3.5 3.1-3.5 3.1"/><path class="codex-cursor" d="M13 15.7h4.5"/>
+    </g>`,
   spark: `<path d="M12 2.6v18.8M2.6 12h18.8M5.35 5.35l13.3 13.3M18.65 5.35L5.35 18.65" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>`,
   plus: `<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,
   close: `<path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,

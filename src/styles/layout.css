@@ -104,7 +104,8 @@
     transition: translate .12s ease;
   }
 }
-.tab-icon {
+.tab-icon,
+.assistant-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -116,18 +117,66 @@
   width: 14px;
   height: 14px;
 }
-.tab-spark {
+/* Shared by session tabs and the running indicator below the transcript. */
+.assistant-icon .ico {
+  width: 16px;
+  height: 16px;
   color: var(--accent);
 }
-.tab-spark.running {
-  animation: pulse 1.4s ease-in-out infinite;
+[data-provider="codex"] > .assistant-icon .ico {
+  color: var(--blue);
+  width: 18px;
+  height: 18px;
 }
-.tab-spark.waiting {
+.assistant-icon .codex-prompt {
+  stroke: var(--bg-app);
+}
+[data-status="waiting"] > .assistant-icon .ico {
   color: var(--amber);
-  animation: pulse 1s ease-in-out infinite;
 }
-.tab-spark.errored {
+[data-status="errored"] > .assistant-icon .ico {
   color: var(--red);
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-provider="claude"][data-status="running"] > .assistant-icon .ico {
+    animation: claude-turn 2.8s linear infinite;
+  }
+  [data-status="running"] > .assistant-icon .codex-prompt {
+    animation: codex-type 1.4s ease-in-out infinite;
+  }
+  [data-status="running"] > .assistant-icon .codex-cursor {
+    animation: blink 0.7s ease-in-out infinite;
+  }
+  [data-status="waiting"] > .assistant-icon .ico {
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+}
+@keyframes claude-turn {
+  0% { transform: rotate(0); }
+  25% { transform: rotate(90deg) scale(.84); }
+  50% { transform: rotate(180deg); }
+  75% { transform: rotate(270deg) scale(.84); }
+  100% { transform: rotate(360deg); }
+}
+@keyframes codex-type {
+  0%, 100% { transform: translateX(-1px); }
+  50% { transform: translateX(1px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-status="running"] > .assistant-icon {
+    position: relative;
+  }
+  [data-status="running"] > .assistant-icon::after {
+    content: "";
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 5px;
+    height: 5px;
+    border: 1px solid var(--bg-app);
+    border-radius: 50%;
+    background: var(--green);
+  }
 }
 .tab-title {
   flex: 1 1 auto;

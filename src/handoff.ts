@@ -25,9 +25,8 @@ export function changeProvider(tab: SessionTab, choice?: Provider): void {
 }
 
 /** Changing the global setting must never redirect a mid-turn insert or approval. */
-export function currentProvider(rt?: SessionRuntime): Provider {
+export function currentProvider(rt?: SessionRuntime, tab = rt && state.sessionTabs.get(rt.tabId)): Provider {
   if (rt?.running && rt.provider) return rt.provider;
-  const tab = rt && state.sessionTabs.get(rt.tabId);
   return (tab && sessionProvider(tab)) ?? getProvider();
 }
 
